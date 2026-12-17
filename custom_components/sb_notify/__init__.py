@@ -1,20 +1,20 @@
-"""SB Notify — one door for phone notifications, in two Android groups.
+"""SB Notify — one door for phone notifications, in one Android group.
 
 Alerts (something is broken): `sb_notify.raise` / `.resolve` / `.dismiss` keep a register
-of open problems keyed by a stable `key`. A new problem notifies; raising it again only
-refreshes its card; critical re-notifies until dismissed; a resolved card clears itself.
-The card's one button, Dismiss, takes it off the phone; it comes back once after a day
-if the problem is still open.
+of open problems keyed by a stable `key`. Notices (household status): `sb_notify.notify` /
+`.clear`, one per key, replaced in place and cleared when their ttl runs out.
 
-Notifications (household status): `sb_notify.notify` / `.clear` show one card per key,
-replaced in place and cleared when its ttl runs out.
+What reaches the phone is the user's choice, set on the sidebar page's Settings tab
+(policy.py): each alert or notice gets its own card, a line on the one summary card, or
+stays on the page only; and rings, stays silent or uses the alarm channel. By default
+only critical alerts get a card of their own; everything else is a line on the summary.
 
-The rules live in register.py and the card layouts in render.py (both HA-free and
-tested offline); this module stores the register, runs the clock and talks to the phone.
-External systems (PKDB, Windmill, Ansible) call the same services over HA's REST API.
+The rules live in register.py, the choice in policy.py and the card layouts in render.py
+(all HA-free and tested offline); this module stores them, runs the clock and talks to
+the phone. External systems (PKDB, Windmill, Ansible) call the same services over REST.
 
 The sidebar page (/sb-notify) is one JS module served by this integration. It reads the
-two sensors' attributes and calls the services, so it needs no API of its own.
+two sensors' attributes, calls the services, and reads/saves settings over websocket.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from typing import Any
 
 import voluptuous as vol
 
-from homeassistant.components import frontend, panel_custom
+from homeassistant.components import frontend, panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, Platform
@@ -39,13 +39,14 @@ from homeassistant.helpers.storage import Store
 from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 
-from . import render
+from . import policy, render
 from .const import (
-    ACTION_DISMISS, CONF_CRITICAL_HOURS, CONF_DISMISS_HOURS, CONF_HEAD, CONF_NOTIFY, CONF_RESOLVED_MINUTES,
-    CONF_WARNING_HOURS, DEFAULTS, DOMAIN, EVENT_ALERT, LEGACY_ACTIONS, PANEL_URL, SEVERITIES, SIGNAL_UPDATE,
-    STATIC_URL, STORE_KEY, STORE_VERSION, TAG_HEAD, TICK_SECONDS,
+    ACTION_DISMISS, ACTION_DISMISS_WARNINGS, CH_CRITICAL, CH_NOTICE, CH_NOTICE_LOUD, CH_RESOLVED, CH_SUMMARY,
+    CH_WARNING, CONF_CRITICAL_HOURS, CONF_DISMISS_HOURS, CONF_NOTIFY, CONF_RESOLVED_MINUTES, CONF_WARNING_HOURS,
+    DEFAULTS, DOMAIN, EVENT_ALERT, LEGACY_ACTIONS, PANEL_URL, SETTINGS_KEY, SEVERITIES, SIGNAL_UPDATE, ST_OPEN,
+    ST_RESOLVED, STATIC_URL, STORE_KEY, STORE_VERSION, TAG_HEAD, TAG_SUMMARY, TICK_SECONDS,
 )
-from .register import Register
+from .register import Register, alert_tag, notice_tag
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.SENSOR]
@@ -76,6 +77,20 @@ SCHEMAS = {
     "clear": vol.Schema({vol.Required("key"): cv.string}),
 }
 
+_RULE = vol.Schema({vol.Optional("show"): vol.Any(None, "", vol.In(policy.SHOWS)),
+                    vol.Optional("sound"): vol.Any(None, "", vol.In(policy.SOUNDS))})
+_HOURS = vol.All(vol.Coerce(float), vol.Range(min=0, max=24 * 30))
+SETTINGS_SCHEMA = vol.Schema({
+    vol.Optional("types"): {vol.In(["critical", "warning", "info", "notice"]): _RULE},
+    vol.Optional("sources"): {cv.string: _RULE},
+    vol.Optional("critical_renotify_hours"): vol.All(vol.Coerce(float), vol.Range(min=0.25, max=48)),
+    vol.Optional("warning_renotify_hours"): vol.All(vol.Coerce(float), vol.Range(min=1, max=24 * 7)),
+    vol.Optional("resolved_minutes"): vol.All(vol.Coerce(float), vol.Range(min=1, max=24 * 60)),
+    vol.Optional("dismiss_return_hours"): _HOURS,
+    vol.Optional("alarm_channel"): vol.All(cv.string, vol.Length(min=1, max=60)),
+    vol.Optional("summary_url"): vol.All(cv.string, vol.Length(min=1, max=200)),
+}, extra=vol.REMOVE_EXTRA)
+
 
 def _since(t: float) -> str:
     return dt_util.as_local(dt_util.utc_from_timestamp(t)).strftime("%b %-d %H:%M")
@@ -84,22 +99,45 @@ def _since(t: float) -> str:
 class Notifier:
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.hass = hass
+        self.entry = entry
         self.opts = {**DEFAULTS, **entry.options}
         self.store = Store(hass, STORE_VERSION, STORE_KEY)
+        self.settings_store = Store(hass, STORE_VERSION, SETTINGS_KEY)
+        self.settings = policy.merged(None)
         self.register = Register(self._seconds())
-        self._head: tuple | None = None
+        self.posted: set[str] = set()       # tags SB Notify has put on the phone and not cleared
+        self._summary: tuple | None = None
+        self._regroup = False               # re-post own cards once (moved group / channel)
         self._unsubs: list = []
 
     def _seconds(self) -> dict[str, float]:
-        o = self.opts
-        return {"critical": o[CONF_CRITICAL_HOURS] * 3600, "warning": o[CONF_WARNING_HOURS] * 3600,
-                "resolved": o[CONF_RESOLVED_MINUTES] * 60, "dismiss": o[CONF_DISMISS_HOURS] * 3600}
+        s = self.settings
+        return {"critical": s["critical_renotify_hours"] * 3600, "warning": s["warning_renotify_hours"] * 3600,
+                "resolved": s["resolved_minutes"] * 60, "dismiss": s["dismiss_return_hours"] * 3600}
 
     async def async_load(self) -> None:
+        stored = await self.settings_store.async_load()
+        if stored is None:                  # first 0.4.0 start: carry 0.3.0's timings over
+            o = self.entry.options
+            stored = {k: o[k] for k in (CONF_CRITICAL_HOURS, CONF_WARNING_HOURS, CONF_RESOLVED_MINUTES,
+                                        CONF_DISMISS_HOURS) if k in o}
+        self.settings = policy.merged(stored)
         data = await self.store.async_load() or {}
         self.register = Register(self._seconds(), data)
-        head = data.get("head")
-        self._head = tuple(head) if head else None
+        summ = data.get("summary")
+        self._summary = tuple(summ) if summ else None
+        if "posted" in data:
+            self.posted = set(data["posted"])
+        else:                               # upgrade from 0.3.0: assume what it may have posted is there
+            r = self.register
+            self.posted = {alert_tag(k) for k, a in r.alerts.items() if a.get("notify_count")}
+            self.posted |= {notice_tag(k) for k in r.notices}
+            self.posted.add(TAG_HEAD)
+            self._regroup = True
+
+    def _dump(self) -> dict:
+        return {**self.register.dump(), "summary": list(self._summary) if self._summary else None,
+                "posted": sorted(self.posted)}
 
     @callback
     def start(self) -> None:
@@ -108,10 +146,14 @@ class Notifier:
         async def _tick(_now=None) -> None:
             await self.apply(self.register.tick(time.time()))
 
+        async def _first() -> None:
+            await self.resync()
+            await _tick()
+
         @callback
         def _go(_event: Event | None = None) -> None:
             self._unsubs.append(async_track_time_interval(self.hass, _tick, timedelta(seconds=TICK_SECONDS)))
-            self.hass.async_create_task(_tick())
+            self.hass.async_create_task(_first())
 
         # The phone's notify service only exists once mobile_app is up: start the clock then.
         if self.hass.state is CoreState.running:
@@ -124,7 +166,29 @@ class Notifier:
         while self._unsubs:
             self._unsubs.pop()()
 
-    # ── services ──────────────────────────────────────────────────────────────
+    # ── settings ──────────────────────────────────────────────────────────────
+
+    def sources(self) -> list[str]:
+        r = self.register
+        found = {policy.source_of(x) for x in [*r.alerts.values(), *r.notices.values(), *r.history]}
+        return sorted(found | set(self.settings["seen_sources"]) | set(self.settings["sources"]))
+
+    def _seen(self, item: dict) -> None:
+        src = policy.source_of(item)
+        if src not in self.settings["seen_sources"]:
+            self.settings["seen_sources"] = sorted({*self.settings["seen_sources"], src})
+            self.settings_store.async_delay_save(lambda: self.settings, 1)
+
+    async def save_settings(self, new: dict) -> None:
+        keep = self.settings["seen_sources"]
+        self.settings = policy.merged({**self.settings, **new, "seen_sources": keep})
+        await self.settings_store.async_save(self.settings)
+        self.register.settings = self._seconds()
+        self._regroup = True                # channels may have changed: re-post own cards silently
+        await self.resync()
+        async_dispatcher_send(self.hass, SIGNAL_UPDATE)
+
+    # ── services and phone buttons ────────────────────────────────────────────
 
     async def handle(self, call: ServiceCall) -> None:
         d: dict[str, Any] = dict(call.data)
@@ -132,68 +196,187 @@ class Notifier:
         r = self.register
         match call.service:
             case "raise":
-                fx = r.raise_(d.pop("key"), d.pop("title"), now, **d)
+                key = d.pop("key")
+                fx = r.raise_(key, d.pop("title"), now, **d)
+                self._seen(r.alerts[key])
             case "resolve":
                 fx = r.resolve(d["key"], now, d.get("message"))
             case "dismiss":
                 fx = r.dismiss(d["key"], now)
             case "notify":
-                fx = r.notify(d.pop("key"), d.pop("title"), now, **d)
+                key = d.pop("key")
+                fx = r.notify(key, d.pop("title"), now, **d)
+                self._seen(r.notices[key])
             case "clear":
                 fx = r.clear(d["key"])
         await self.apply(fx)
 
     async def _on_action(self, event: Event) -> None:
         action = str(event.data.get("action") or "")
+        now = time.time()
+        if action == ACTION_DISMISS_WARNINGS:
+            fx: list[dict] = []
+            for a in self.register.open_alerts():
+                if a["state"] == ST_OPEN and a["severity"] == "warning":
+                    fx += self.register.dismiss(a["key"], now)
+            await self.apply(fx)
+            return
         for prefix in (ACTION_DISMISS, *LEGACY_ACTIONS):
             if action.startswith(prefix):
-                await self.apply(self.register.dismiss(action[len(prefix):], time.time()))
+                await self.apply(self.register.dismiss(action[len(prefix):], now))
                 return
 
     # ── effects ───────────────────────────────────────────────────────────────
 
     async def apply(self, fx: list[dict]) -> None:
         r = self.register
-        now = time.time()
         for f in fx:
             match f["op"]:
                 case "event":
                     self.hass.bus.async_fire(EVENT_ALERT, {k: f[k] for k in ("key", "state", "severity")})
                 case "show_alert":
-                    await self._send(render.alert(r.alerts[f["key"]], loud=f["loud"], since=_since))
+                    await self._alert_card(r.alerts[f["key"]], loud=f["loud"])
                 case "show_resolved":
-                    await self._send(render.resolved(r.alerts[f["key"]], linger_seconds=r.settings["resolved"]))
+                    a = r.alerts[f["key"]]
+                    if alert_tag(a["key"]) in self.posted:    # only where its own card was
+                        await self._send(render.resolved(a, linger_seconds=r.settings["resolved"]))
                 case "show_notice":
-                    await self._send(render.notice(r.notices[f["key"]], now=now))
+                    await self._notice_card(r.notices[f["key"]])
                 case "clear":
-                    await self._send(render.clear(f["tag"]))
-        await self._update_head()
+                    await self._clear(f["tag"])
+        await self._update_summary()
         if fx:
-            self.store.async_delay_save(lambda: {**r.dump(), "head": list(self._head) if self._head else None}, 1)
+            self.store.async_delay_save(self._dump, 1)
             async_dispatcher_send(self.hass, SIGNAL_UPDATE)
 
-    async def _update_head(self) -> None:
-        card = render.head(self.register.open_alerts()) if self.opts[CONF_HEAD] else None
-        sig = (card["title"], card["message"]) if card else None
-        if sig == self._head:
+    async def _alert_card(self, a: dict, *, loud: bool) -> None:
+        show, sound = policy.decide(self.settings, a, "alert")
+        if show == "card" and a["state"] == ST_OPEN and a["severity"] != "info":
+            ch, imp = policy.channel(self.settings, a, "alert", sound)
+            await self._send(render.alert(a, loud=loud and sound != "silent", since=_since, channel=ch, importance=imp))
+        else:
+            await self._clear(alert_tag(a["key"]))
+
+    async def _notice_card(self, n: dict, *, quiet: bool = False) -> None:
+        show, sound = policy.decide(self.settings, n, "notice")
+        if show == "card":
+            ch, imp = policy.channel(self.settings, n, "notice", sound)
+            await self._send(render.notice(n, now=time.time(), loud=not quiet and sound != "silent",
+                                           channel=ch, importance=imp))
+        else:
+            await self._clear(notice_tag(n["key"]))
+
+    async def resync(self) -> None:
+        """Make the phone match the register and the settings: post missing own cards
+        (silently), clear cards that now belong on the summary, refresh the summary."""
+        r = self.register
+        regroup, self._regroup = self._regroup, False
+        for a in list(r.alerts.values()):
+            tag = alert_tag(a["key"])
+            if a["state"] == ST_RESOLVED:
+                continue                    # its Resolved card clears itself
+            show, _ = policy.decide(self.settings, a, "alert")
+            wants = show == "card" and a["state"] == ST_OPEN and a["severity"] != "info"
+            if wants and (regroup or tag not in self.posted):
+                await self._alert_card(a, loud=False)
+            elif not wants:
+                await self._clear(tag)
+        for n in list(r.notices.values()):
+            show, _ = policy.decide(self.settings, n, "notice")
+            if show == "card" and (regroup or notice_tag(n["key"]) not in self.posted):
+                await self._notice_card(n, quiet=True)
+            elif show != "card":
+                await self._clear(notice_tag(n["key"]))
+        await self._clear(TAG_HEAD)
+        await self._update_summary(force=regroup)
+        self.store.async_delay_save(self._dump, 1)
+
+    async def _update_summary(self, *, force: bool = False) -> None:
+        r = self.register
+        alerts = [a for a in r.open_alerts() if a["state"] == ST_OPEN and a["severity"] != "info"
+                  and policy.decide(self.settings, a, "alert")[0] != "page"]
+        notices = [n for n in sorted(r.notices.values(), key=lambda n: -n["posted_at"])
+                   if policy.decide(self.settings, n, "notice")[0] == "summary"]
+        card = render.summary(alerts, notices, url=self.settings["summary_url"])
+        sig = (card["title"], card["message"], len(card["data"]["actions"])) if card else None
+        if sig == self._summary and not force:
             return
-        self._head = sig
-        await self._send(card or render.clear(TAG_HEAD))
+        self._summary = sig
+        if card:
+            await self._send(card)
+        else:
+            await self._clear(TAG_SUMMARY)
+
+    async def _clear(self, tag: str) -> None:
+        if tag in self.posted:              # never spend a push clearing what isn't there
+            await self._send(render.clear(tag))
 
     async def _send(self, payload: dict) -> None:
+        tag = payload.get("data", {}).get("tag")
         domain, _, service = self.opts[CONF_NOTIFY].partition(".")
         try:
             await self.hass.services.async_call(domain, service, payload, blocking=True)
         except Exception:  # noqa: BLE001 — one failed send must not stop the rest, or the register
-            _LOGGER.warning("SB Notify: %s.%s failed for %s", domain, service, payload.get("data", {}).get("tag"),
-                            exc_info=True)
+            _LOGGER.warning("SB Notify: %s.%s failed for %s", domain, service, tag, exc_info=True)
+            return
+        if tag:
+            if payload.get("message") == render.CLEAR:
+                self.posted.discard(tag)
+            else:
+                self.posted.add(tag)
+
+
+# ── websocket: the Settings tab ──────────────────────────────────────────────
+
+def _notifier(hass: HomeAssistant) -> Notifier | None:
+    return hass.data.get(DOMAIN)
+
+
+def _settings_reply(n: Notifier) -> dict:
+    s = n.settings
+    return {
+        "settings": {k: v for k, v in s.items() if k != "seen_sources"},
+        "sources": n.sources(),
+        "channels": {"ring_alert": CH_CRITICAL, "silent_alert": CH_WARNING, "ring_notice": CH_NOTICE_LOUD,
+                     "silent_notice": CH_NOTICE, "resolved": CH_RESOLVED, "summary": CH_SUMMARY,
+                     "alarm": s["alarm_channel"]},
+    }
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/settings"})
+@callback
+def ws_get_settings(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    n = _notifier(hass)
+    if n is None:
+        connection.send_error(msg["id"], "not_loaded", "SB Notify is not set up")
+        return
+    connection.send_result(msg["id"], _settings_reply(n))
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/settings/save", vol.Required("settings"): dict})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_save_settings(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    n = _notifier(hass)
+    if n is None:
+        connection.send_error(msg["id"], "not_loaded", "SB Notify is not set up")
+        return
+    try:
+        new = SETTINGS_SCHEMA(msg["settings"])
+    except vol.Invalid as err:
+        connection.send_error(msg["id"], "invalid", str(err))
+        return
+    await n.save_settings(new)
+    connection.send_result(msg["id"], _settings_reply(n))
 
 
 async def _register_panel(hass: HomeAssistant) -> None:
-    """The sidebar page. Once per HA run: an options change reloads the entry, not this."""
+    """The sidebar page and its websocket commands. Once per HA run."""
     if hass.data.get(f"{DOMAIN}_panel"):
         return
     hass.data[f"{DOMAIN}_panel"] = True
+    websocket_api.async_register_command(hass, ws_get_settings)
+    websocket_api.async_register_command(hass, ws_save_settings)
     integration = await async_get_integration(hass, DOMAIN)
     try:
         await hass.http.async_register_static_paths(
@@ -227,8 +410,7 @@ async def _reload(hass: HomeAssistant, entry: ConfigEntry) -> None:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     notifier: Notifier = entry.runtime_data
     notifier.stop()
-    await notifier.store.async_save({**notifier.register.dump(),
-                                     "head": list(notifier._head) if notifier._head else None})
+    await notifier.store.async_save(notifier._dump())
     for name in SCHEMAS:
         hass.services.async_remove(DOMAIN, name)
     hass.data.pop(DOMAIN, None)

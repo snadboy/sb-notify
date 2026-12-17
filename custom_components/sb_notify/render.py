@@ -1,7 +1,8 @@
 """What each card looks like on the phone: register entries → HA Android notify payloads.
 
 Pure Python. `since(epoch) -> str` formats a time for the card ("Oct 16 21:15"), and is
-passed in so this module needs no time zone of its own.
+passed in so this module needs no time zone of its own. Which channel a card uses is
+decided by policy.py from the user's settings and passed in.
 
 Companion-app fields used (https://companion.home-assistant.io/docs/notifications/):
 tag (replace in place), group (bundle), channel + importance (sound), alert_once
@@ -14,16 +15,14 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from .const import (
-    ACTION_DISMISS, CH_CRITICAL, CH_HEAD, CH_NOTICE, CH_NOTICE_LOUD, CH_RESOLVED, CH_WARNING,
-    GROUP_ALERTS, GROUP_NOTICES, ST_OPEN, TAG_HEAD,
+    ACTION_DISMISS, ACTION_DISMISS_WARNINGS, CH_RESOLVED, CH_SUMMARY, GROUP, SUMMARY_LINES, TAG_SUMMARY,
 )
 from .register import alert_tag, notice_tag
 
 CLEAR = "clear_notification"
 
 
-def alert(a: dict, *, loud: bool, since: Callable[[float], str]) -> dict:
-    critical = a["severity"] == "critical"
+def alert(a: dict, *, loud: bool, since: Callable[[float], str], channel: str, importance: str) -> dict:
     bits = [f"since {since(a['first_seen'])}"]
     if a["count"] > 1:
         bits.append(f"{a['count']:,} times")
@@ -33,11 +32,9 @@ def alert(a: dict, *, loud: bool, since: Callable[[float], str]) -> dict:
         actions.append({"action": "URI", "title": "Open", "uri": a["url"]})
     data = {
         "tag": alert_tag(a["key"]),
-        "group": GROUP_ALERTS,
-        # A caller's own channel (power outages ring on the phone's "alarm" channel) wins; the
-        # phone already knows that channel, so its sound and DND settings are the phone's.
-        "channel": a.get("channel") or (CH_CRITICAL if critical else CH_WARNING),
-        "importance": "high" if critical else "low",
+        "group": GROUP,
+        "channel": channel,
+        "importance": importance,
         "alert_once": not loud,
         "sticky": True,
         "actions": actions,
@@ -50,7 +47,7 @@ def alert(a: dict, *, loud: bool, since: Callable[[float], str]) -> dict:
 def resolved(a: dict, *, linger_seconds: float) -> dict:
     data = {
         "tag": alert_tag(a["key"]),
-        "group": GROUP_ALERTS,
+        "group": GROUP,
         "channel": CH_RESOLVED,
         "importance": "low",
         "alert_once": True,
@@ -61,13 +58,13 @@ def resolved(a: dict, *, linger_seconds: float) -> dict:
     return {"title": f"Resolved: {a['title']}", "message": a.get("resolve_message") or "Back to normal", "data": data}
 
 
-def notice(n: dict, *, now: float) -> dict:
+def notice(n: dict, *, now: float, loud: bool, channel: str, importance: str) -> dict:
     data = {
         "tag": notice_tag(n["key"]),
-        "group": GROUP_NOTICES,
-        "channel": CH_NOTICE_LOUD if n["loud"] else CH_NOTICE,
-        "importance": "default" if n["loud"] else "low",
-        "alert_once": not n["loud"],
+        "group": GROUP,
+        "channel": channel,
+        "importance": importance,
+        "alert_once": not loud,
         "sticky": True,
     }
     if n["expires_at"] is not None:
@@ -79,23 +76,34 @@ def notice(n: dict, *, now: float) -> dict:
     return {"title": n["title"], "message": n["message"], "data": data}
 
 
-def head(open_alerts: list[dict]) -> dict | None:
-    """The status card at the top of the Alerts group, or None when nothing is on the phone.
+def _count(n: int, word: str) -> str:
+    return f"{n} {word}" + ("" if n == 1 else "s")
 
-    Counts only alerts whose cards are on the phone: open, not info, not dismissed."""
-    pushed = [a for a in open_alerts if a["severity"] != "info" and a["state"] == ST_OPEN]
-    if not pushed:
+
+def summary(alerts: list[dict], notices: list[dict], *, url: str) -> dict | None:
+    """The one card that stands for everything open, or None when there is nothing.
+
+    `alerts`: open alerts to list, worst first. `notices`: notices to list, newest first.
+    Silent always; replaced in place. The title is the counts; Android shows the title and
+    the first line when the card is collapsed, so the first line is the worst item."""
+    if not alerts and not notices:
         return None
-    crit = sum(1 for a in pushed if a["severity"] == "critical")
-    title = f"Alerts: {len(pushed)} open" + (f" · {crit} critical" if crit else "")
-    lines = [a["title"] for a in pushed[:3]]
-    if len(pushed) > 3:
-        lines.append(f"and {len(pushed) - 3} more")
+    crit = sum(1 for a in alerts if a["severity"] == "critical")
+    warn = sum(1 for a in alerts if a["severity"] == "warning")
+    parts = [f"{crit} critical" if crit else "", _count(warn, "warning") if warn else "",
+             _count(len(notices), "notice") if notices else ""]
+    titles = [a["title"] for a in alerts] + [n["title"] for n in notices]
+    lines = titles[:SUMMARY_LINES]
+    if len(titles) > SUMMARY_LINES:
+        lines.append(f"+{len(titles) - SUMMARY_LINES} more")
+    actions = [{"action": "URI", "title": "Open", "uri": url}]
+    if warn:
+        actions.append({"action": ACTION_DISMISS_WARNINGS, "title": "Dismiss warnings"})
     return {
-        "title": title,
+        "title": " · ".join(p for p in parts if p),
         "message": "\n".join(lines),
-        "data": {"tag": TAG_HEAD, "group": GROUP_ALERTS, "channel": CH_HEAD, "importance": "min",
-                 "alert_once": True, "sticky": True},
+        "data": {"tag": TAG_SUMMARY, "group": GROUP, "channel": CH_SUMMARY, "importance": "low",
+                 "alert_once": True, "sticky": True, "clickAction": url, "actions": actions},
     }
 
 

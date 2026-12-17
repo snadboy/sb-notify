@@ -1,4 +1,4 @@
-"""Offline checks for register.py and render.py.   python3 tests/test_register.py   (or pytest)
+"""Offline checks for register.py, policy.py and render.py.   python3 tests/test_register.py   (or pytest)
 
 The package's __init__ imports Home Assistant, so the pure modules are loaded under a
 stand-in package that never runs it.
@@ -15,6 +15,7 @@ sys.modules["sbn"] = _pkg
 R = importlib.import_module("sbn.register")
 V = importlib.import_module("sbn.render")
 C = importlib.import_module("sbn.const")
+P = importlib.import_module("sbn.policy")
 
 H = 3600
 SETTINGS = {"critical": 4 * H, "warning": 24 * H, "resolved": 15 * 60, "dismiss": 24 * H}
@@ -207,31 +208,13 @@ def test_render_alert_buttons_and_channels():
     r = R.Register(SETTINGS)
     r.raise_("k", "PKDB down", 0, severity="critical", url="https://x/", message="m")
     r.raise_("k", "PKDB down", 9, severity="critical", message="m")
-    p = V.alert(r.alerts["k"], loud=True, since=since)
+    p = V.alert(r.alerts["k"], loud=True, since=since, channel=C.CH_CRITICAL, importance="high")
     d = p["data"]
-    assert d["tag"] == "sbn-a:k" and d["group"] == C.GROUP_ALERTS and d["channel"] == C.CH_CRITICAL
+    assert d["tag"] == "sbn-a:k" and d["group"] == C.GROUP and d["channel"] == C.CH_CRITICAL
     assert d["alert_once"] is False and d["importance"] == "high"
     assert d["actions"] == [{"action": "SBN_DISMISS:k", "title": "Dismiss"},
                             {"action": "URI", "title": "Open", "uri": "https://x/"}]   # url kept on re-raise
     assert p["message"] == "m\nsince t0 · 2 times"
-
-
-def test_render_channel_override_kept_across_reraise():
-    r = R.Register(SETTINGS)
-    r.raise_("power:outage", "Power outage", 0, severity="critical", channel="alarm")
-    r.raise_("power:outage", "Power outage - spreading", 5, severity="critical")
-    a = r.alerts["power:outage"]
-    assert a["channel"] == "alarm" and V.alert(a, loud=False, since=since)["data"]["channel"] == "alarm"
-    r.resolve("power:outage", 9)
-    assert V.resolved(a, linger_seconds=900)["data"]["channel"] == C.CH_RESOLVED
-
-
-def test_render_warning_is_quiet_channel():
-    r = R.Register(SETTINGS)
-    r.raise_("k", "t", 0, url="https://x/")
-    d = V.alert(r.alerts["k"], loud=True, since=since)["data"]
-    assert d["channel"] == C.CH_WARNING and d["importance"] == "low" and d["clickAction"] == "https://x/"
-    assert d["actions"][-1] == {"action": "URI", "title": "Open", "uri": "https://x/"}
 
 
 def test_render_resolved_times_out():
@@ -240,35 +223,84 @@ def test_render_resolved_times_out():
     r.resolve("k", 1)
     p = V.resolved(r.alerts["k"], linger_seconds=900)
     assert p["title"] == "Resolved: t" and p["data"]["timeout"] == 900 and p["data"]["tag"] == "sbn-a:k"
+    assert p["data"]["channel"] == C.CH_RESOLVED and p["data"]["group"] == C.GROUP
 
 
 def test_render_notice_timeout_counts_down():
     r = R.Register(SETTINGS)
     r.notify("k", "Dryer done", 0, ttl=7200)
-    d = V.notice(r.notices["k"], now=3600)["data"]
-    assert d["timeout"] == 3600 and d["group"] == C.GROUP_NOTICES and d["channel"] == C.CH_NOTICE
+    d = V.notice(r.notices["k"], now=3600, loud=False, channel=C.CH_NOTICE, importance="low")["data"]
+    assert d["timeout"] == 3600 and d["group"] == C.GROUP and d["alert_once"] is True
     r.notify("k", "Garage open?", 0, ttl=0, loud=True)
-    p = V.notice(r.notices["k"], now=10)
-    assert "timeout" not in p["data"] and p["data"]["channel"] == C.CH_NOTICE_LOUD
+    p = V.notice(r.notices["k"], now=10, loud=True, channel=C.CH_NOTICE_LOUD, importance="default")
+    assert "timeout" not in p["data"] and p["data"]["alert_once"] is False
     assert p["message"] == "Garage open?" and "title" not in p          # no body: one line, untitled
-    r.notify("k", "Dryer done", 0, message="Load 2 of 2")
-    assert V.notice(r.notices["k"], now=1)["title"] == "Dryer done"
 
 
-def test_render_head():
-    assert V.head([]) is None
+def test_render_summary_counts_lines_and_buttons():
+    assert V.summary([], [], url="/sb-notify") is None
     r = R.Register(SETTINGS)
-    r.raise_("i", "info only", 0, severity="info")
-    assert V.head(r.open_alerts()) is None
+    r.raise_("c", "Power outage", 0, severity="critical")
+    r.raise_("w1", "wan-pin down", 1)
+    r.raise_("w2", "FP300 unavailable", 2)
     for i in range(4):
-        r.raise_(f"w{i}", f"warn {i}", i)
-    r.raise_("c", "crit", 9, severity="critical")
-    h = V.head(r.open_alerts())
-    assert h["title"] == "Alerts: 5 open · 1 critical"
-    assert h["message"].splitlines() == ["crit", "warn 0", "warn 1", "and 2 more"]
-    for i in range(4):
-        r.dismiss(f"w{i}", 20)
-    assert V.head(r.open_alerts())["title"] == "Alerts: 1 open · 1 critical"
+        r.notify(f"n{i}", f"notice {i}", 10 + i)
+    notices = sorted(r.notices.values(), key=lambda n: -n["posted_at"])
+    s = V.summary(r.open_alerts(), notices, url="/sb-notify")
+    assert s["title"] == "1 critical · 2 warnings · 4 notices"
+    assert s["message"].splitlines() == ["Power outage", "wan-pin down", "FP300 unavailable", "notice 3", "notice 2",
+                                         "+2 more"]
+    d = s["data"]
+    assert d["tag"] == "sbn-sum" and d["group"] == C.GROUP and d["channel"] == C.CH_SUMMARY and d["alert_once"]
+    assert [a["title"] for a in d["actions"]] == ["Open", "Dismiss warnings"] and d["clickAction"] == "/sb-notify"
+    s = V.summary([], notices[:1], url="/x")
+    assert s["title"] == "1 notice" and [a["title"] for a in s["data"]["actions"]] == ["Open"]
+
+
+S0 = P.merged(None)
+
+
+def test_policy_defaults_by_type():
+    crit = {"key": "kuma:storm", "source": "kuma", "severity": "critical"}
+    warn = {"key": "kuma-x", "source": "kuma", "severity": "warning"}
+    info = {"key": "apt:reboot", "severity": "info"}
+    note = {"key": "metra:inbound", "loud": True}
+    quiet = {"key": "cents:rem:4", "loud": False}
+    assert P.decide(S0, crit, "alert") == ("card", "ring")
+    assert P.decide(S0, warn, "alert") == ("summary", "silent")
+    assert P.decide(S0, info, "alert") == ("page", "silent")
+    assert P.decide(S0, quiet, "notice") == ("summary", "silent")
+    assert P.decide(S0, note, "notice") == ("summary", "ring")      # the automation asked; no rule says no
+
+
+def test_policy_source_overrides():
+    s = P.merged({"sources": {"power": {"show": "card", "sound": "alarm"}, "laundry": {"show": "card"},
+                              "metra": {"sound": "silent"}}})
+    out = {"key": "power:outage", "source": "nut", "severity": "critical"}
+    assert P.source_of(out) == "nut"                                  # source field wins over the key
+    out = {"key": "power:outage", "severity": "critical", "channel": "alarm"}
+    assert P.decide(s, out, "alert") == ("card", "alarm")
+    assert P.channel(s, out, "alert", "alarm") == ("alarm", "high")
+    assert P.decide(s, {"key": "laundry:dryer", "loud": False}, "notice") == ("card", "silent")  # running
+    assert P.decide(s, {"key": "laundry:dryer", "loud": True}, "notice") == ("card", "ring")     # done
+    assert P.channel(s, {}, "notice", "ring") == (C.CH_NOTICE_LOUD, "default")
+    assert P.decide(s, {"key": "metra:inbound", "loud": True}, "notice") == ("summary", "silent")
+
+
+def test_policy_caller_channel_without_override():
+    a = {"key": "x:y", "severity": "critical", "channel": "alarm"}
+    assert P.decide(S0, a, "alert") == ("card", "custom")
+    assert P.channel(S0, a, "alert", "custom") == ("alarm", "high")
+    assert P.channel(S0, a, "alert", "silent") == (C.CH_WARNING, "low")
+
+
+def test_policy_merged_keeps_defaults_and_drops_blanks():
+    s = P.merged({"types": {"warning": {"show": "card"}}, "sources": {"kuma": {"show": "", "sound": "ring"}},
+                  "resolved_minutes": 30})
+    assert s["types"]["warning"] == {"show": "card", "sound": "silent"}
+    assert s["types"]["critical"] == {"show": "card", "sound": "ring"}
+    assert s["sources"] == {"kuma": {"sound": "ring"}} and s["resolved_minutes"] == 30
+    assert s["dismiss_return_hours"] == 24.0 and P.merged(None)["sources"] == {}
 
 
 if __name__ == "__main__":

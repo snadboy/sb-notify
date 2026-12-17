@@ -1,13 +1,17 @@
 /* SB Notify — the sidebar page (/sb-notify).
  *
- * Three lists: open alerts (worst first; dismissed ones dimmed, with when they come back),
- * live notifications (with when they clear) and recently resolved alerts. It reads the
- * attributes of sensor.sb_notify_alerts and sensor.sb_notify_notifications and acts through
- * the sb_notify services, so the integration needs no API of its own for it.
+ * Now: three lists, open alerts (worst first; dismissed ones dimmed, with when they come
+ * back), live notifications (with when they clear) and recently resolved alerts. It reads
+ * the attributes of sensor.sb_notify_alerts and sensor.sb_notify_notifications and acts
+ * through the sb_notify services.
+ *
+ * Settings: what shows on the phone (its own card, a line on the summary card, or this page
+ * only) and how it sounds, by type and by source, plus the timings. Read and saved with the
+ * sb_notify/settings websocket commands (saving needs an admin).
  *
  * Row style: window.SBKit from the SB UI Kit integration (a manifest dependency).
  */
-const VERSION = "0.3.0";
+const VERSION = "0.4.0";
 
 const kit = () => (window.SBKit && window.SBKit.api >= 1 ? window.SBKit : null);
 let kitPromise = null;
@@ -62,7 +66,33 @@ a.sbk-open { text-decoration: none; }
         color: var(--primary-color); font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
 .err { color: var(--error-color); font-size: 13px; padding: 8px 16px; border-top: 1px solid var(--divider-color); }
 .ver { color: var(--secondary-text-color); font-size: 12px; margin: 0 4px; }
+.tabs { display: flex; gap: 4px; }
+.tabs button { min-height: 36px; padding: 0 14px; border: 0; border-radius: 18px; background: none; color: inherit; font: inherit; font-size: 14px; opacity: .8; cursor: pointer; }
+.tabs button[aria-pressed=true] { background: rgba(255,255,255,.18); opacity: 1; font-weight: 500; }
+.tabs button:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
+.intro { color: var(--secondary-text-color); font-size: 14px; line-height: 1.5; padding: 0 16px 12px; margin: 0; }
+.grid { display: grid; grid-template-columns: minmax(90px, 1fr) minmax(0, 1.2fr) minmax(0, 1.3fr); gap: 8px 12px; align-items: center; padding: 10px 16px; border-top: 1px solid var(--divider-color); }
+.grid.h { font-size: 12px; color: var(--secondary-text-color); padding-block: 8px; }
+.grid .nm { font-size: 15px; overflow-wrap: anywhere; }
+.grid .nm small { display: block; font-size: 12px; color: var(--secondary-text-color); }
+select, input.num, input.txt { font: inherit; font-size: 16px; min-height: 40px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--divider-color); background: var(--card-background-color, #fff); color: var(--primary-text-color); color-scheme: light dark; width: 100%; box-sizing: border-box; }
+select option { background: var(--card-background-color, #fff); color: var(--primary-text-color); }
+select:focus-visible, input:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 1px; }
+.form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 180px); gap: 10px 12px; align-items: center; padding: 10px 16px 16px; border-top: 1px solid var(--divider-color); }
+.form label { font-size: 15px; } .form label small { display: block; font-size: 12px; color: var(--secondary-text-color); }
+.add { display: flex; gap: 8px; padding: 10px 16px 16px; border-top: 1px solid var(--divider-color); }
+.add input { flex: 1; }
+.chans { margin: 0; padding: 4px 16px 16px 34px; font-size: 14px; line-height: 1.6; }
+.chans b { font-weight: 500; }
+.save { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.save .ok { color: var(--success-color, #43a047); font-size: 14px; } .save .bad { color: var(--error-color); font-size: 14px; }
+.btn.primary { background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: transparent; }
+@media (max-width: 560px) { .grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .grid .nm { grid-column: 1 / -1; } .grid.h span:first-child { display: none; } .form { grid-template-columns: minmax(0, 1fr); } }
 `;
+const SHOW_OPTS = [["card", "Own card"], ["summary", "Summary line"], ["page", "Page only"]];
+const SOUND_OPTS = [["ring", "Ring"], ["silent", "Silent"], ["alarm", "Alarm channel"]];
+const TYPES = [["critical", "Critical", "alerts"], ["warning", "Warning", "alerts"], ["info", "Info", "alerts"], ["notice", "Notice", "household notices"]];
+const opts = (list, val, first) => (first ? `<option value="">${first}</option>` : "") + list.map(([v, l]) => `<option value="${v}" ${v === val ? "selected" : ""}>${l}</option>`).join("");
 
 class SbNotifyPanel extends HTMLElement {
   constructor() {
@@ -70,6 +100,8 @@ class SbNotifyPanel extends HTMLElement {
     this._menu = null;        // "a:<key>" | "n:<key>" | "head" — the open ⋮ menu
     this._allRecent = false;
     this._error = "";
+    this._tab = "now";        // "now" | "settings"
+    this._cfg = null;         // settings as last loaded or saved
   }
   set hass(h) {
     const prev = this._hass;
@@ -95,15 +127,23 @@ class SbNotifyPanel extends HTMLElement {
     const root = this.attachShadow({ mode: "open" });
     root.innerHTML = `<style>${STYLE}</style>
       <div class="bar"><ha-menu-button></ha-menu-button><div class="title">SB Notify</div>
-        <a href="/config/integrations/integration/sb_notify">Settings</a></div>
+        <div class="tabs" role="group" aria-label="View"><button type="button" data-tab="now" aria-pressed="true">Now</button><button type="button" data-tab="settings" aria-pressed="false">Settings</button></div></div>
       <div class="page"><div class="col"><div class="body"><div class="sbk-wait">Loading…</div></div>
         <div class="ver">SB Notify ${VERSION}</div></div></div>`;
     this._menuEl = root.querySelector("ha-menu-button");
     this._menuEl.narrow = this._narrow;
+    root.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => this._setTab(b.dataset.tab)));
     whenKit().then((k) => {
       if (k?.sheet) root.adoptedStyleSheets = [...root.adoptedStyleSheets, k.sheet];
       this._render();
     });
+  }
+
+  _setTab(tab) {
+    this._tab = tab;
+    this.shadowRoot.querySelectorAll("[data-tab]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tab === tab)));
+    this._built = false;
+    this._render();
   }
 
   _render() {
@@ -111,6 +151,10 @@ class SbNotifyPanel extends HTMLElement {
     if (!root || !this._hass) return;
     const body = root.querySelector(".body");
     if (!k) { body.innerHTML = `<div class="sbk-wait">Waiting for SB UI Kit…</div>`; return; }
+    if (this._tab === "settings") {         // drawn once per visit: live updates must not wipe a half-edited form
+      if (!this._built) { this._built = true; this._loadSettings(body); }
+      return;
+    }
     const a = this._a, n = this._n;
     if (!a) { body.innerHTML = `<ha-card><div class="sbk-empty">The SB Notify sensors are not there. Is the integration set up?</div></ha-card>`; return; }
     const alerts = a.attributes.alerts || [], recent = a.attributes.recent || [], notes = n?.attributes.notifications || [];
@@ -178,6 +222,97 @@ class SbNotifyPanel extends HTMLElement {
     }));
     body.querySelectorAll(".sbk-menu button").forEach((b) => b.addEventListener("click", () => this._act(b.dataset.act)));
     body.querySelector(".more")?.addEventListener("click", () => { this._allRecent = !this._allRecent; this._render(); });
+  }
+
+  async _loadSettings(body) {
+    body.innerHTML = `<div class="sbk-wait">Loading settings…</div>`;
+    try {
+      this._cfg = await this._hass.callWS({ type: "sb_notify/settings" });
+      this._drawSettings(body, "");
+    } catch (e) {
+      body.innerHTML = `<ha-card><div class="sbk-empty">Could not load the settings: ${esc(e?.message || e)}</div></ha-card>`;
+    }
+  }
+
+  _drawSettings(body, status) {
+    const c = this._cfg, s = c.settings, ch = c.channels;
+    const srcs = [...new Set([...(c.sources || []), ...Object.keys(s.sources || {}), ...(this._extra || [])])].sort();
+    const typeRow = ([t, name, sub]) => `<div class="grid"><div class="nm">${name}<small>${sub}</small></div>
+        <select data-type="${t}" data-f="show" aria-label="${name}: shows as">${opts(SHOW_OPTS, s.types[t]?.show)}</select>
+        <select data-type="${t}" data-f="sound" aria-label="${name}: sound">${opts(SOUND_OPTS, s.types[t]?.sound)}</select></div>`;
+    const srcRow = (src) => { const o = (s.sources || {})[src] || {};
+      return `<div class="grid"><div class="nm">${esc(src)}</div>
+        <select data-src="${esc(src)}" data-f="show" aria-label="${esc(src)}: shows as">${opts(SHOW_OPTS, o.show, "By type")}</select>
+        <select data-src="${esc(src)}" data-f="sound" aria-label="${esc(src)}: sound">${opts(SOUND_OPTS, o.sound, "Automation decides")}</select></div>`; };
+    const num = (id, label, sub, v, step) => `<label for="${id}">${label}<small>${sub}</small></label><input class="num" id="${id}" type="number" min="0" step="${step}" value="${esc(v)}">`;
+    body.innerHTML = `
+      <ha-card>
+        <div class="sbk-head"><h2>By type</h2></div>
+        <p class="intro">What happens to each kind of alert or notice. <b>Own card</b>: its own notification. <b>Summary line</b>: a line on the one summary card, which is always silent. <b>Page only</b>: just on this page. A notice's sound applies only when it has its own card.</p>
+        <div class="grid h"><span>Type</span><span>Shows as</span><span>Sound</span></div>
+        ${TYPES.map(typeRow).join("")}
+      </ha-card>
+      <ha-card>
+        <div class="sbk-head"><h2>By source</h2></div>
+        <p class="intro">Exceptions for one source, which is the part of a key before the colon (laundry, metra, cents) or an alert's source (kuma, matter, power). <b>Automation decides</b> keeps the sound the automation asks for: laundry rings when it finishes but not when it starts.</p>
+        <div class="grid h"><span>Source</span><span>Shows as</span><span>Sound</span></div>
+        ${srcs.length ? srcs.map(srcRow).join("") : `<div class="sbk-empty">No sources yet; they appear here the first time they send something.</div>`}
+        <div class="add"><input class="txt" id="newsrc" placeholder="Add a source, e.g. garage" aria-label="New source name"><button class="sbk-btn" id="addsrc" type="button">Add</button></div>
+      </ha-card>
+      <ha-card>
+        <div class="sbk-head"><h2>Timing</h2></div>
+        <div class="form">
+          ${num("crit", "Critical rings again every", "hours, until dismissed (own cards)", s.critical_renotify_hours, 0.25)}
+          ${num("warn", "Warning shown once more after", "hours (own cards)", s.warning_renotify_hours, 1)}
+          ${num("res", "Resolved cards stay for", "minutes", s.resolved_minutes, 1)}
+          ${num("back", "Dismissed alerts come back after", "hours if still open; 0 = only if worse", s.dismiss_return_hours, 1)}
+          <label for="alarm">Alarm channel name<small>the phone channel used for "Alarm channel"</small></label><input class="txt" id="alarm" value="${esc(s.alarm_channel)}">
+          <label for="url">Summary card opens<small>a dashboard path or a full link</small></label><input class="txt" id="url" value="${esc(s.summary_url)}">
+        </div>
+      </ha-card>
+      <ha-card>
+        <div class="sbk-head"><h2>Sounds on the phone</h2></div>
+        <p class="intro">SB Notify picks a channel; the phone decides what each channel sounds like. Change tone, vibration or Do Not Disturb under Settings → Apps → Home Assistant → Notifications. The channels:</p>
+        <ul class="chans">
+          <li><b>${esc(ch.ring_alert)}</b>: alerts that ring (pop-up and sound)</li>
+          <li><b>${esc(ch.silent_alert)}</b>: alerts with their own card, silent</li>
+          <li><b>${esc(ch.ring_notice)}</b>: notices that ring (sound, no pop-up)</li>
+          <li><b>${esc(ch.silent_notice)}</b>: notices with their own card, silent</li>
+          <li><b>${esc(ch.summary)}</b>: the summary card · <b>${esc(ch.resolved)}</b>: Resolved cards</li>
+          <li><b>${esc(ch.alarm)}</b>: "Alarm channel" (your own)</li>
+        </ul>
+        <p class="intro">The phone itself is set in the integration's <a href="/config/integrations/integration/sb_notify">Configure</a>.</p>
+      </ha-card>
+      <div class="save"><button class="sbk-btn btn primary" id="save" type="button">Save</button><button class="sbk-btn" id="revert" type="button">Revert</button><span class="${status.startsWith("Saved") ? "ok" : "bad"}" id="status">${esc(status)}</span></div>`;
+    body.querySelector("#addsrc").addEventListener("click", () => {
+      const v = body.querySelector("#newsrc").value.trim().toLowerCase();
+      if (v) { this._extra = [...(this._extra || []), v]; this._drawSettings(body, ""); }
+    });
+    body.querySelector("#revert").addEventListener("click", () => { this._extra = []; this._drawSettings(body, ""); });
+    body.querySelector("#save").addEventListener("click", () => this._saveSettings(body));
+  }
+
+  async _saveSettings(body) {
+    const q = (sel) => body.querySelector(sel);
+    const types = {}, sources = {};
+    body.querySelectorAll("select[data-type]").forEach((el) => { (types[el.dataset.type] ||= {})[el.dataset.f] = el.value; });
+    body.querySelectorAll("select[data-src]").forEach((el) => { if (el.value) (sources[el.dataset.src] ||= {})[el.dataset.f] = el.value; });
+    const settings = {
+      types, sources,
+      critical_renotify_hours: Number(q("#crit").value), warning_renotify_hours: Number(q("#warn").value),
+      resolved_minutes: Number(q("#res").value), dismiss_return_hours: Number(q("#back").value),
+      alarm_channel: q("#alarm").value.trim() || "alarm", summary_url: q("#url").value.trim() || "/sb-notify",
+    };
+    q("#save").disabled = true;
+    try {
+      this._cfg = await this._hass.callWS({ type: "sb_notify/settings/save", settings });
+      this._extra = [];
+      this._drawSettings(body, `Saved ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.`);
+    } catch (e) {
+      q("#save").disabled = false;
+      q("#status").className = "bad";
+      q("#status").textContent = `Not saved: ${e?.message || e}`;
+    }
   }
 
   _setMenu(id) {

@@ -1,6 +1,10 @@
 # SB Notify
 
-One door for phone notifications in Home Assistant, in two Android groups:
+One door for phone notifications in Home Assistant. Everything lands in **one Android
+group**, headed by a silent **summary card** ("1 critical · 2 warnings · 3 notices", up to
+five titles, **Open** and **Dismiss warnings** buttons). Per type and per source, the
+**Settings** tab decides whether an item gets its own card, a line on the summary card, or
+only shows on the sidebar page, and whether it rings. Two kinds of item:
 
 - **Alerts**: something is broken. A register of open problems, keyed by a stable `key`.
   A new problem notifies; raising it again only refreshes its card; critical re-notifies
@@ -18,16 +22,26 @@ One door for phone notifications in Home Assistant, in two Android groups:
 | `sb_notify.raise` | `key`, `title`, `message`, `severity` (critical / warning / info), `url`, `source`, `ttl`, `channel`, `escalate` | Open a problem, or refresh it. Notifies again only if severity goes up, or with `escalate: true` (an outage spreading: rings again, un-dismisses). `info` never pushes. With `ttl`, it resolves itself if not raised again in time. `channel` uses a phone channel of your own instead of the severity's (power outages: `alarm`). |
 | `sb_notify.resolve` | `key`, `message` | Card becomes "Resolved: …" and clears itself after 15 min. |
 | `sb_notify.dismiss` | `key` | Card leaves the phone, reminders stop; back once after 24 h if still open (option; 0 = never), at once if severity goes up. |
-| `sb_notify.notify` | `key`, `title`, `message`, `url`, `ttl` (default 4 h, 0 = until cleared), `loud` | Show or replace a notice. |
+| `sb_notify.notify` | `key`, `title`, `message`, `url`, `ttl` (default 4 h, 0 = until cleared), `loud` | Show or replace a notice. `loud` rings when the notice has its own card, unless its source's Sound says otherwise. |
 | `sb_notify.clear` | `key` | Remove a notice. |
 
-| Severity | On open | Re-notify | Channel |
-| --- | --- | --- | --- |
-| critical | sound | every 4 h until dismissed | `Alerts: critical` (high) |
-| warning | silent | once, after 24 h | `Alerts` (low) |
-| info | none (sensor only) | never | none |
+Defaults (all changeable in Settings):
 
-Timings, the phone's notify service and the status card are in the integration's options.
+| Type | Shows as | Sound | Re-notify (own card) |
+| --- | --- | --- | --- |
+| critical | own card | ring (`Alerts: critical`, high) | every 4 h until dismissed |
+| warning | summary line | silent | once, after 24 h |
+| info | page only | silent | never |
+| notice | summary line | silent | n/a |
+
+## Settings
+
+The sidebar page's **Settings** tab (admins): by type, by source (the part of a key before
+the colon, or an alert's `source`), the timings, the alarm channel's name and where the
+summary card opens. Source Sound **Automation decides** keeps what the automation asked for
+(`loud`, `channel`). Saving re-sorts what is already on the phone without ringing. The
+phone's notify service is the only thing in the integration's options. Websocket commands:
+`sb_notify/settings`, `sb_notify/settings/save`.
 
 From outside HA (REST, long-lived token):
 
@@ -52,7 +66,11 @@ It needs the **SB UI Kit** integration (a manifest dependency).
 
 ## Phone
 
-Cards use tags `sbn-a:<key>` (alerts), `sbn-n:<key>` (notices) and `sbn-head` (status card),
-groups `sb-notify-alerts` and `sb-notify-notifications`. Android sets a channel's sound and
-importance the first time it sees the channel; change them afterwards in the phone's
-notification settings for the Home Assistant app.
+Cards use tags `sbn-sum` (summary), `sbn-a:<key>` (alerts) and `sbn-n:<key>` (notices), all
+in group `sb-notify`. Channels: `Alerts: critical`, `Alerts`, `Alerts: resolved`,
+`Notifications: with sound`, `Notifications`, `Summary`, plus the alarm channel. Android sets a
+channel's sound and importance the first time it sees the channel; change them afterwards in
+the phone's notification settings for the Home Assistant app.
+
+Upgrading from 0.3.x clears the old status card (`sbn-head`) and cards that now belong on the
+summary, and re-posts the rest silently in the new group.

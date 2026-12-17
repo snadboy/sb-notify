@@ -5,7 +5,7 @@
 | Repo | github.com/snadboy/sb-notify (public since 2026-11-17; created 2026-11-02) — local `~/projects/git/sb-notify`, branch `main` |
 | Domain | `sb_notify` (MIT), single config entry |
 | Design | Claude Doc "Homelab Incidents & Notifications — Design": https://claude.ai/artifact/X25rMcRs4gBMGPqpBrw6jT |
-| Tests | `python3 tests/test_register.py` (offline, 26 checks: register rules + card payloads) |
+| Tests | `python3 tests/test_register.py` (offline, 28 checks: register rules, card payloads, settings policy) |
 | Validate | `docker run --rm -v "$PWD/custom_components":/github/workspace/custom_components:ro ghcr.io/home-assistant/hassfest:latest` |
 | Quick test deploy | `tar czf - --exclude=__pycache__ -C custom_components sb_notify \| ssh snadboy@homeassistant "cd /config/custom_components && sudo tar xzf -"` then a FULL HA restart |
 | Release (Marketplace) | Installed through Marketplace since 2026-11-17 (custom repo, v0.3.0); update entity **`update.sb_notify`** (no `_update` suffix, unlike the other SB repos). Bump `manifest.json` version AND `VERSION` in `frontend/sb-notify.js` (the `?v=` cache-buster) → commit, push → `gh release create vX.Y.Z` → `update.install` on `update.sb_notify` → confirm files → full restart, asked for first (never batched with the install). Use this, not the quick deploy, so Marketplace's record matches the files. |
@@ -78,11 +78,39 @@ dismiss, resolve → Recently resolved at once; page screenshotted at 1280 px an
 ~/.cache/ms-playwright, playwright module from ~/.npm/_npx); remove the container's root-owned
 config with `docker run --rm --entrypoint rm -v …` (a plain rm fails silently on them).
 
+## 0.4.0 — one group, summary card, Settings tab (2026-12-16)
+
+User (2026-12-16): wanted all messages consolidated into one grouping; chose a **collapsed**
+summary card; laundry rings, Metra silent; sound and other choices must be end-user settings,
+not automation YAML; retire the always-on Homelab status card.
+
+- One Android group `sb-notify`; summary card `sbn-sum` (channel `Summary`, low, sticky,
+  alert_once): counts title, up to 5 titles, Open (`summary_url`) + Dismiss warnings
+  (`SBN_DISMISS_WARNINGS`, dismisses every open warning). Head card (`sbn-head`) gone.
+- `policy.py` (HA-free): settings → (show card/summary/page, sound ring/silent/alarm/custom).
+  Sound precedence: source override → item `channel` (custom) → item `loud` (ring) → type default.
+  Settings in `.storage/sb_notify.settings`; options flow keeps only the notify service.
+  0.3.0 timings migrate from entry options on first load.
+- `posted` tag set in the register store: clears/resolved cards only go to tags actually on
+  the phone. No `posted` in the store = upgrade from 0.3.x → resync with regroup (clear
+  summary/page items + `sbn-head`, re-post own cards silently). Resync also runs on every
+  settings save.
+- Panel: Now | Settings tabs; websocket `sb_notify/settings` (get, incl. seen sources and channel
+  names) and `sb_notify/settings/save` (admin, voluptuous schema).
+
+Verified 2026-12-16 in a throwaway HA 2026.12.2 container (v0.3.0 seeded with power/kuma/cents/
+laundry/metra, swapped to 0.4.0): upgrade regroup exactly as above; settings get/save; laundry
+card silent while running and rings on done; Metra loud flag silenced by source override, stays
+in summary; power source → alarm channel; Dismiss warnings; resolve of a carded alert posts a
+Resolved card, of a summary-only one only refreshes the summary; screenshots of both tabs.
+Fixed in testing: number inputs overflowed (box-sizing).
+
+Live settings to apply after install: sources `power` card + alarm, `laundry` card + automation
+decides, `metra` sound silent. Power outage automation: `source: nut` → `power`, drop `channel: alarm`.
+
 ## Next steps
 
-1. Confirm on the real phone: Dismiss button, group bundling, channel sounds, head-card order.
-2. Decide the always-on `automation.homelab_ongoing_status_card` (direct push, own channel
-   `Homelab Status`): keep, fold into the Alerts group, or retire in favour of the head card.
+1. Confirm on the real phone: summary card collapsed, group bundling, laundry ring, Dismiss warnings.
 
 ## Migrated (2026-11-03)
 

@@ -15,17 +15,12 @@
     "step": {
       "init": {
         "title": "SB Notify",
+        "description": "What shows on the phone, which sound it uses and the timings are set on the SB Notify page in the sidebar (Settings tab).",
         "data": {
-          "notify_service": "Phone notify service",
-          "critical_renotify_hours": "Critical: notify again every",
-          "warning_renotify_hours": "Warning: notify once more after",
-          "resolved_minutes": "Resolved cards stay for",
-          "head_card": "Status card at the top of the Alerts group",
-          "dismiss_return_hours": "Dismissed alerts still open come back after"
+          "notify_service": "Phone notify service"
         },
         "data_description": {
-          "notify_service": "A mobile_app notify service, e.g. notify.mobile_app_pixel_snadboy",
-          "dismiss_return_hours": "0 = a dismissed alert stays off the phone until it gets worse"
+          "notify_service": "A mobile_app notify service, e.g. notify.mobile_app_pixel_snadboy"
         }
       }
     }
@@ -49,7 +44,7 @@
         },
         "severity": {
           "name": "Severity",
-          "description": "critical rings and repeats until dismissed; warning is silent and repeats once; info never pushes."
+          "description": "critical, warning or info. What each does on the phone is set on the SB Notify page (Settings)."
         },
         "url": {
           "name": "URL",
@@ -65,7 +60,7 @@
         },
         "channel": {
           "name": "Phone channel",
-          "description": "Use this Android notification channel instead of the severity's own, e.g. alarm for power outages."
+          "description": "Use this Android channel for its own card, unless the SB Notify page sets a sound for this source."
         },
         "escalate": {
           "name": "Escalate",
@@ -113,7 +108,7 @@
         },
         "loud": {
           "name": "Loud",
-          "description": "Use the channel with sound."
+          "description": "Ask for a sound. The SB Notify page's settings for this source take precedence."
         }
       }
     },
