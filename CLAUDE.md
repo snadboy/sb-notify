@@ -5,7 +5,7 @@
 | Repo | github.com/snadboy/sb-notify (public since 2026-11-17; created 2026-11-02) — local `~/projects/git/sb-notify`, branch `main` |
 | Domain | `sb_notify` (MIT), single config entry |
 | Design | Claude Doc "Homelab Incidents & Notifications — Design": https://claude.ai/artifact/X25rMcRs4gBMGPqpBrw6jT |
-| Tests | `python3 tests/test_register.py` (offline, 28 checks: register rules, card payloads, settings policy) |
+| Tests | `python3 tests/test_register.py` (offline, 31 checks: register rules, card payloads, settings policy, notify bridge) |
 | Validate | `docker run --rm -v "$PWD/custom_components":/github/workspace/custom_components:ro ghcr.io/home-assistant/hassfest:latest` |
 | Quick test deploy | `tar czf - --exclude=__pycache__ -C custom_components sb_notify \| ssh snadboy@homeassistant "cd /config/custom_components && sudo tar xzf -"` then a FULL HA restart |
 | Release (Marketplace) | Installed through Marketplace since 2026-11-17 (custom repo, v0.3.0); update entity **`update.sb_notify`** (no `_update` suffix, unlike the other SB repos). Bump `manifest.json` version AND `VERSION` in `frontend/sb-notify.js` (the `?v=` cache-buster) → commit, push → `gh release create vX.Y.Z` → `update.install` on `update.sb_notify` → confirm files → full restart, asked for first (never batched with the install). Use this, not the quick deploy, so Marketplace's record matches the files. |
@@ -114,6 +114,19 @@ from its three raises. `automation.homelab_ongoing_status_card` disabled and its
 (`homelab-status`) cleared; the automation was deleted on 2026-12-17 at the user's request
 (its config is described in `~/projects/docs/notifications.md`, "The ongoing status card").
 Android explainer page updated for 0.4.0: https://claude.ai/artifact/1Uqi49u6YSLSuQpLjWYhUh
+
+## 0.4.1 — `notify.sb_notify` for SB Watch (2026-12-17)
+
+User asked who sends the "Lights on too long" / "Batteries low" cards outside the SB Notify
+bundle: **SB Watch** rules (8 of them) notify `notify.mobile_app_pixel_snadboy` directly
+(tag `sb_watch_<entry_id>`, no group). Fix without touching SB Watch: SB Notify registers
+`notify.sb_notify` (registered in the `notify` domain from async_setup_entry, removed on unload);
+`bridge.py` maps a message to `sb_notify.notify` with key `<slug(title)>:<tag>`, ttl 0, url from
+clickAction; `clear_notification` clears every notice whose key ends in `:<tag>` (a renamed rule's
+old notice too). So each SB Watch rule is its own source in Settings. SB Watch's own failure alert
+(`<tag>_failed`, title "Action failed: …", priority high) comes through as a loud notice.
+Summary lines show titles only, so a rule's "17 active: …" text is on the page / own card.
+Verified in a throwaway HA 2026.12.2 by calling notify.sb_notify the way SB Watch's actions.py does.
 
 ## Next steps
 

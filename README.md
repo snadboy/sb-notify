@@ -43,6 +43,16 @@ summary card opens. Source Sound **Automation decides** keeps what the automatio
 phone's notify service is the only thing in the integration's options. Websocket commands:
 `sb_notify/settings`, `sb_notify/settings/save`.
 
+### `notify.sb_notify`
+
+For senders that can only call a `notify.*` service (SB Watch rules): point them at
+`notify.sb_notify` instead of `notify.mobile_app_<phone>`. Each message becomes a notice
+(until cleared) keyed `<source>:<tag>`, where the source is `data.source` or else the title
+as a slug ("Garage Door Open timeout" → `garage_door_open_timeout`), so each sender can be
+set on its own in Settings. `message: clear_notification` with `data.tag` clears it.
+`data.clickAction`/`url` become the card's link; `data.priority: high` or `data.loud` asks
+for sound (what Settings' "Automation decides" honours).
+
 From outside HA (REST, long-lived token):
 
 ```bash

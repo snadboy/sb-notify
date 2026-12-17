@@ -1,4 +1,4 @@
-"""Offline checks for register.py, policy.py and render.py.   python3 tests/test_register.py   (or pytest)
+"""Offline checks for register.py, policy.py, render.py and bridge.py.   python3 tests/test_register.py   (or pytest)
 
 The package's __init__ imports Home Assistant, so the pure modules are loaded under a
 stand-in package that never runs it.
@@ -16,6 +16,7 @@ R = importlib.import_module("sbn.register")
 V = importlib.import_module("sbn.render")
 C = importlib.import_module("sbn.const")
 P = importlib.import_module("sbn.policy")
+B = importlib.import_module("sbn.bridge")
 
 H = 3600
 SETTINGS = {"critical": 4 * H, "warning": 24 * H, "resolved": 15 * 60, "dismiss": 24 * H}
@@ -301,6 +302,39 @@ def test_policy_merged_keeps_defaults_and_drops_blanks():
     assert s["types"]["critical"] == {"show": "card", "sound": "ring"}
     assert s["sources"] == {"kuma": {"sound": "ring"}} and s["resolved_minutes"] == 30
     assert s["dismiss_return_hours"] == 24.0 and P.merged(None)["sources"] == {}
+
+
+# ── notify.sb_notify bridge ───────────────────────────────────────────────────
+
+def test_bridge_sb_watch_message_becomes_notice_keyed_by_rule():
+    calls = B.translate("17 active: Desk, Hall", "Lights on too long",
+                        {"tag": "sb_watch_01ABC", "notification_id": "sb_watch_01ABC",
+                         "clickAction": "entityId:light.desk", "url": "entityId:light.desk"}, [])
+    assert calls == [("notify", {"key": "lights_on_too_long:sb_watch_01ABC", "title": "Lights on too long",
+                                 "message": "17 active: Desk, Hall", "ttl": 0, "loud": False,
+                                 "url": "entityId:light.desk"})]
+    n = R.Register(SETTINGS)
+    n.notify(**{k: v for k, v in calls[0][1].items()}, now=0)
+    assert n.notices["lights_on_too_long:sb_watch_01ABC"]["expires_at"] is None      # until cleared
+    assert P.source_of(n.notices["lights_on_too_long:sb_watch_01ABC"]) == "lights_on_too_long"
+
+
+def test_bridge_clear_by_tag_and_rename():
+    keys = ["lights_on_too_long:sb_watch_01ABC", "laundry:dryer", "garage:sb_watch_01XYZ"]
+    assert B.translate("clear_notification", None, {"tag": "sb_watch_01ABC"}, keys) == [
+        ("clear", {"key": "lights_on_too_long:sb_watch_01ABC"})]
+    assert B.translate("clear_notification", None, {}, keys) == []
+    renamed = B.translate("2 active: x", "Garage door open", {"tag": "sb_watch_01XYZ"}, keys)
+    assert renamed[0] == ("clear", {"key": "garage:sb_watch_01XYZ"})
+    assert renamed[1][1]["key"] == "garage_door_open:sb_watch_01XYZ"
+
+
+def test_bridge_failure_alert_is_loud_and_source_override():
+    (svc, f), = B.translate("Desk: could not turn off", "Action failed: Desk",
+                            {"tag": "sb_watch_01ABC_failed", "priority": "high", "ttl": 0}, [])
+    assert svc == "notify" and f["loud"] and f["key"] == "action_failed_desk:sb_watch_01ABC_failed"
+    (_, f), = B.translate("hello", None, {"source": "Watch"}, [])
+    assert f["key"] == "watch:message" and f["title"] == "hello" and f["message"] == ""
 
 
 if __name__ == "__main__":

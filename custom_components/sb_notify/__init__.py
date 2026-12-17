@@ -12,6 +12,7 @@ only critical alerts get a card of their own; everything else is a line on the s
 The rules live in register.py, the choice in policy.py and the card layouts in render.py
 (all HA-free and tested offline); this module stores them, runs the clock and talks to
 the phone. External systems (PKDB, Windmill, Ansible) call the same services over REST.
+Senders that only know `notify.*` (SB Watch) use `notify.sb_notify` (bridge.py).
 
 The sidebar page (/sb-notify) is one JS module served by this integration. It reads the
 two sensors' attributes, calls the services, and reads/saves settings over websocket.
@@ -39,7 +40,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 
-from . import policy, render
+from . import bridge, policy, render
 from .const import (
     ACTION_DISMISS, ACTION_DISMISS_WARNINGS, CH_CRITICAL, CH_NOTICE, CH_NOTICE_LOUD, CH_RESOLVED, CH_SUMMARY,
     CH_WARNING, CONF_CRITICAL_HOURS, CONF_DISMISS_HOURS, CONF_NOTIFY, CONF_RESOLVED_MINUTES, CONF_WARNING_HOURS,
@@ -76,6 +77,12 @@ SCHEMAS = {
     }),
     "clear": vol.Schema({vol.Required("key"): cv.string}),
 }
+NOTIFY_SCHEMA = vol.Schema({
+    vol.Required("message"): cv.string,
+    vol.Optional("title"): cv.string,
+    vol.Optional("target"): object,
+    vol.Optional("data"): dict,
+}, extra=vol.ALLOW_EXTRA)
 
 _RULE = vol.Schema({vol.Optional("show"): vol.Any(None, "", vol.In(policy.SHOWS)),
                     vol.Optional("sound"): vol.Any(None, "", vol.In(policy.SOUNDS))})
@@ -191,10 +198,21 @@ class Notifier:
     # ── services and phone buttons ────────────────────────────────────────────
 
     async def handle(self, call: ServiceCall) -> None:
-        d: dict[str, Any] = dict(call.data)
+        await self.apply(self._run(call.service, dict(call.data)))
+
+    async def handle_notify(self, call: ServiceCall) -> None:
+        """`notify.sb_notify`: a plain notify call, made into notices (bridge.py)."""
+        calls = bridge.translate(call.data.get("message", ""), call.data.get("title"), call.data.get("data"),
+                                 self.register.notices)
+        fx: list[dict] = []
+        for service, fields in calls:
+            fx += self._run(service, fields)
+        await self.apply(fx)
+
+    def _run(self, service: str, d: dict[str, Any]) -> list[dict]:
         now = time.time()
         r = self.register
-        match call.service:
+        match service:
             case "raise":
                 key = d.pop("key")
                 fx = r.raise_(key, d.pop("title"), now, **d)
@@ -209,7 +227,9 @@ class Notifier:
                 self._seen(r.notices[key])
             case "clear":
                 fx = r.clear(d["key"])
-        await self.apply(fx)
+            case _:
+                fx = []
+        return fx
 
     async def _on_action(self, event: Event) -> None:
         action = str(event.data.get("action") or "")
@@ -397,6 +417,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN] = notifier
     for name, schema in SCHEMAS.items():
         hass.services.async_register(DOMAIN, name, notifier.handle, schema=schema)
+    hass.services.async_register("notify", DOMAIN, notifier.handle_notify, schema=NOTIFY_SCHEMA)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     notifier.start()
     entry.async_on_unload(entry.add_update_listener(_reload))
@@ -413,6 +434,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await notifier.store.async_save(notifier._dump())
     for name in SCHEMAS:
         hass.services.async_remove(DOMAIN, name)
+    hass.services.async_remove("notify", DOMAIN)
     hass.data.pop(DOMAIN, None)
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
