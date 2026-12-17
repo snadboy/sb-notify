@@ -111,7 +111,9 @@ On start the 4 Cents bill-reminder cards became one "4 notices" summary card. Se
 sources `power` card + alarm, `laundry` card + automation decides, `metra` sound silent.
 `automation.power_outage_detect_and_alert`: `source: nut` → `power`, `channel: alarm` removed
 from its three raises. `automation.homelab_ongoing_status_card` disabled and its card
-(`homelab-status`) cleared — retired, not deleted.
+(`homelab-status`) cleared; the automation was deleted on 2026-12-17 at the user's request
+(its config is described in `~/projects/docs/notifications.md`, "The ongoing status card").
+Android explainer page updated for 0.4.0: https://claude.ai/artifact/1Uqi49u6YSLSuQpLjWYhUh
 
 ## Next steps
 
