@@ -105,8 +105,13 @@ in summary; power source → alarm channel; Dismiss warnings; resolve of a carde
 Resolved card, of a summary-only one only refreshes the summary; screenshots of both tabs.
 Fixed in testing: number inputs overflowed (box-sizing).
 
-Live settings to apply after install: sources `power` card + alarm, `laundry` card + automation
-decides, `metra` sound silent. Power outage automation: `source: nut` → `power`, drop `channel: alarm`.
+**Live 2026-12-17 09:53** (Marketplace `update.install` with `version: v0.4.0`, which also
+refreshed `latest_version`; files checked against the release; full restart, back 09:53:10).
+On start the 4 Cents bill-reminder cards became one "4 notices" summary card. Settings saved:
+sources `power` card + alarm, `laundry` card + automation decides, `metra` sound silent.
+`automation.power_outage_detect_and_alert`: `source: nut` → `power`, `channel: alarm` removed
+from its three raises. `automation.homelab_ongoing_status_card` disabled and its card
+(`homelab-status`) cleared — retired, not deleted.
 
 ## Next steps
 
