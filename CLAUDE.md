@@ -128,6 +128,17 @@ old notice too). So each SB Watch rule is its own source in Settings. SB Watch's
 Summary lines show titles only, so a rule's "17 active: …" text is on the page / own card.
 Verified in a throwaway HA 2026.12.2 by calling notify.sb_notify the way SB Watch's actions.py does.
 
+**Live 2026-12-17 10:19** (Marketplace v0.4.1, files checked, restart). The 8 SB Watch rules with a
+notify service now use `notify.sb_notify` (changed through each rule's options flow with its own
+form defaults; only notify_service differs, 4 rules now also store their default window/url/act
+fields). The `custom:sb-watch-card` on `dashboard-monitor` (default for new rules) also points at
+`notify.sb_notify`. SB Watch only notifies on a CHANGE of its active set, so the two rules active at
+switch-over (Lights on too long, Batteries low) were seeded by hand in SB Watch's own wording and
+their old phone cards (`sb_watch_<entry_id>`) cleared. Settings: `garage_door_open_timeout`,
+`front_door_yale_lock_unlocked_timeout`, `back_door_yale_lock_unlocked_timeout` → own card + ring
+(they rang before, on HA's default channel); the other SB Watch rules are silent summary lines.
+SB Watch failure alerts arrive as source `action_failed_<rule>` (loud, but a summary line unless set).
+
 ## Next steps
 
 1. Confirm on the real phone: summary card collapsed, group bundling, laundry ring, Dismiss warnings.
