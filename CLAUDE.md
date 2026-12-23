@@ -170,5 +170,8 @@ every NUT-blind alert. Reset to the 1970 sentinel by hand.
 
 Old sticky laundry cards (tags `Laundry - Wash`, `Laundry - Dry`, `Laundry - Wash Watchdog`)
 were cleared on the phone. Not yet seen through a real wash/dry cycle or Metra delay.
-3. PKDB: `notify.sh` incident channel (health_check anomaly codes → keys), then retire
-   its Gotify route and heartbeat bulletin. Bulletin triage lane reads `sensor.sb_notify_alerts`.
+3. PKDB: pkdb PR 24 (2026-12-22) sends `pkdb:task:<name>`, `pkdb:overdue`, `pkdb:queue`,
+   `pkdb:ingest`, `pkdb:anthropic-auth`, `pkdb:pinky_ai_search` and reminder notices; the bulletin
+   copy stays on purpose (it is the record when HA is down). Pending: merge + deploy.
+   The other Gotify senders moved the same day: see `~/projects/docs/notifications.md`.
+   Later: bulletin triage lane reads `sensor.sb_notify_alerts`.
