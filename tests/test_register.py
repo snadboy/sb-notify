@@ -337,6 +337,97 @@ def test_bridge_failure_alert_is_loud_and_source_override():
     assert f["key"] == "watch:message" and f["title"] == "hello" and f["message"] == ""
 
 
+# ── questions (notices with buttons) ──────────────────────────────────────────
+
+def btn(id, actions=None, remind=None):
+    return {"id": id, "title": id.title(), "actions": actions, "expect": None, "expect_within": 30, "remind_after": remind}
+
+
+BTNS = [btn("close", [{"action": "cover.close_cover"}]), btn("later", remind=1800), btn("leave")]
+
+
+def asked(ttl=None, **kw):
+    r = R.Register(SETTINGS)
+    fx = r.ask("garage:open", "Garage is open", 0, buttons=BTNS, token="t1", ttl=ttl, **kw)
+    assert ops(fx, "show_notice")
+    return r, r.notices["garage:open"]
+
+
+def test_question_success_replies_and_closes():
+    r, n = asked()
+    assert r.question(token="t1") is n and r.question(key="garage:open") is n and r.question(token="old") is None
+    b, fx = r.answer("garage:open", "close", 10)
+    assert b["id"] == "close" and n["state"] == "running" and not ops(fx, "clear")
+    assert r.answer("garage:open", "close", 11) == (None, [])            # second tap
+    assert r.tick(10 * H) == []                                          # not expired while it runs
+    fx = r.finish("garage:open", "t1", 20, ok=True, text="Close: done.")
+    assert fx[0]["op"] == "show_reply" and fx[0]["text"] == "Close: done." and r.notices == {}
+
+
+def test_question_failure_asks_again_with_note():
+    r, n = asked(ttl=60)
+    r.answer("garage:open", "close", 50)
+    fx = r.finish("garage:open", "t1", 55, ok=False, text="Close: that didn't work (x).")
+    assert fx == [{"op": "show_notice", "key": "garage:open", "loud": True}]
+    assert n["state"] == "asked" and n["note"].startswith("Close: that") and n["expires_at"] == 55 + C.FAILED_MIN_SECONDS
+    assert r.answer("garage:open", "close", 60)[0]["id"] == "close" and n["note"] is None      # retry
+
+
+def test_question_cleared_or_reasked_while_running():
+    r, _ = asked()
+    r.answer("garage:open", "close", 1)
+    r.clear("garage:open")
+    assert r.finish("garage:open", "t1", 2, ok=False, text="x") == []
+    r.ask("garage:open", "Again", 3, buttons=BTNS, token="t2")
+    assert r.finish("garage:open", "t1", 4, ok=True, text="x") == [] and r.notices["garage:open"]["token"] == "t2"
+
+
+def test_question_remind_waits_then_asks_again():
+    r, n = asked(ttl=2 * H)
+    b, fx = r.answer("garage:open", "later", 100)
+    assert n["state"] == "waiting" and fx[0]["op"] == "show_reply"
+    assert r.tick(100 + 1799) == []
+    r = R.Register(SETTINGS, r.dump())                                   # survives a restart
+    assert ops(r.tick(1900), "show_notice") and r.notices["garage:open"]["expires_at"] == 1900 + 2 * H
+    assert ops(r.tick(1900 + 2 * H), "clear")                            # unanswered: closes
+    r, _ = asked()
+    r.answer("garage:open", "later", 0)
+    r.clear("garage:open")
+    assert r.tick(5000) == []                                            # cleared while waiting: never asked again
+
+
+def test_question_plain_button_just_closes():
+    r, _ = asked()
+    b, fx = r.answer("garage:open", "leave", 1)
+    assert b["id"] == "leave" and ops(fx, "clear") and r.notices == {}
+    assert r.answer("garage:open", "leave", 2) == (None, [])
+
+
+def test_question_interrupted_by_restart():
+    r, n = asked()
+    r.answer("garage:open", "close", 1)
+    r = R.Register(SETTINGS, r.dump())
+    assert ops(r.interrupted(100), "show_notice") and "restarted" in r.notices["garage:open"]["note"]
+    assert r.interrupted(101) == []
+
+
+def test_question_render_and_policy():
+    r, n = asked(message="Open for 20 minutes")
+    d = V.notice(n, now=0, loud=True, channel=C.CH_NOTICE_LOUD, importance="default")
+    assert [a["action"] for a in d["data"]["actions"]] == ["SBN_ANSWER:t1:close", "SBN_ANSWER:t1:later", "SBN_ANSWER:t1:leave"]
+    assert d["data"]["tag"] == "sbn-n:garage:open" and d["data"]["priority"] == "high"
+    r.answer("garage:open", "close", 1)
+    d = V.notice(n, now=1, loud=False, channel=C.CH_NOTICE, importance="low")
+    assert "actions" not in d["data"] and d["message"] == "Close: working on it…"
+    assert P.decide(S0, n, "notice") == ("card", "ring")
+    assert P.decide(S0, {**n, "loud": False}, "notice") == ("card", "silent")
+    s = P.merged({"sources": {"garage": {"show": "summary", "sound": "silent"}}})
+    assert P.decide(s, n, "notice") == ("card", "silent")
+    s = P.merged({"sources": {"garage": {"show": "page"}}})
+    assert P.decide(s, n, "notice")[0] == "page"
+    assert P.decide(S0, {"key": "garage:x", "loud": False}, "notice") == ("summary", "silent")     # plain notice unchanged
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
     for name, fn in tests:

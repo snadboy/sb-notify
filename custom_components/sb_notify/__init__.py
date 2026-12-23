@@ -2,7 +2,9 @@
 
 Alerts (something is broken): `sb_notify.raise` / `.resolve` / `.dismiss` keep a register
 of open problems keyed by a stable `key`. Notices (household status): `sb_notify.notify` /
-`.clear`, one per key, replaced in place and cleared when their ttl runs out.
+`.clear`, one per key, replaced in place and cleared when their ttl runs out. Questions:
+`sb_notify.ask` is a notice with up to three buttons of the caller's own; a press (phone, page
+or `sb_notify.answer`) runs that button's actions here and says whether it worked (answer.py).
 
 What reaches the phone is the user's choice, set on the sidebar page's Settings tab
 (policy.py): each alert or notice gets its own card, a line on the one summary card, or
@@ -20,7 +22,9 @@ two sensors' attributes, calls the services, and reads/saves settings over webso
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import secrets
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -32,7 +36,8 @@ from homeassistant.components import frontend, panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, Platform
-from homeassistant.core import CoreState, Event, HomeAssistant, ServiceCall, callback
+from homeassistant.core import Context, CoreState, Event, HomeAssistant, ServiceCall, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
@@ -40,12 +45,13 @@ from homeassistant.helpers.storage import Store
 from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 
-from . import bridge, policy, render
+from . import answer, bridge, policy, render
 from .const import (
-    ACTION_DISMISS, ACTION_DISMISS_WARNINGS, CH_CRITICAL, CH_NOTICE, CH_NOTICE_LOUD, CH_RESOLVED, CH_SUMMARY,
+    ACTION_ANSWER, ACTION_DISMISS, ACTION_DISMISS_WARNINGS, CH_CRITICAL, CH_NOTICE, CH_NOTICE_LOUD, CH_RESOLVED, CH_SUMMARY,
     CH_WARNING, CONF_CRITICAL_HOURS, CONF_DISMISS_HOURS, CONF_NOTIFY, CONF_RESOLVED_MINUTES, CONF_WARNING_HOURS,
-    DEFAULTS, DOMAIN, EVENT_ALERT, LEGACY_ACTIONS, PANEL_URL, SETTINGS_KEY, SEVERITIES, SIGNAL_UPDATE, ST_OPEN,
+    DEFAULTS, DOMAIN, EVENT_ALERT, EVENT_ANSWER, LEGACY_ACTIONS, PANEL_URL, Q_WAITING, SETTINGS_KEY, SEVERITIES, SIGNAL_UPDATE, ST_OPEN,
     ST_RESOLVED, STATIC_URL, STORE_KEY, STORE_VERSION, TAG_HEAD, TAG_SUMMARY, TICK_SECONDS,
+    WORKING_AFTER_SECONDS,
 )
 from .register import Register, alert_tag, notice_tag
 
@@ -76,6 +82,16 @@ SCHEMAS = {
         vol.Optional("loud", default=False): cv.boolean,
     }),
     "clear": vol.Schema({vol.Required("key"): cv.string}),
+    "ask": vol.Schema({
+        vol.Required("key"): cv.string,
+        vol.Required("title"): cv.string,
+        vol.Optional("message", default=""): cv.string,
+        vol.Required("buttons"): answer.BUTTONS_SCHEMA,
+        vol.Optional("url"): cv.string,
+        vol.Optional("ttl"): _secs,
+        vol.Optional("loud"): cv.boolean,
+    }),
+    "answer": vol.Schema({vol.Required("key"): cv.string, vol.Required("button"): cv.string}),
 }
 NOTIFY_SCHEMA = vol.Schema({
     vol.Required("message"): cv.string,
@@ -88,7 +104,7 @@ _RULE = vol.Schema({vol.Optional("show"): vol.Any(None, "", vol.In(policy.SHOWS)
                     vol.Optional("sound"): vol.Any(None, "", vol.In(policy.SOUNDS))})
 _HOURS = vol.All(vol.Coerce(float), vol.Range(min=0, max=24 * 30))
 SETTINGS_SCHEMA = vol.Schema({
-    vol.Optional("types"): {vol.In(["critical", "warning", "info", "notice"]): _RULE},
+    vol.Optional("types"): {vol.In(["critical", "warning", "info", "notice", "question"]): _RULE},
     vol.Optional("sources"): {cv.string: _RULE},
     vol.Optional("critical_renotify_hours"): vol.All(vol.Coerce(float), vol.Range(min=0.25, max=48)),
     vol.Optional("warning_renotify_hours"): vol.All(vol.Coerce(float), vol.Range(min=1, max=24 * 7)),
@@ -116,6 +132,7 @@ class Notifier:
         self._summary: tuple | None = None
         self._regroup = False               # re-post own cards once (moved group / channel)
         self._unsubs: list = []
+        self._answered: dict[str, float] = {}   # tokens of questions answered lately (a double tap)
 
     def _seconds(self) -> dict[str, float]:
         s = self.settings
@@ -154,6 +171,7 @@ class Notifier:
             await self.apply(self.register.tick(time.time()))
 
         async def _first() -> None:
+            await self.apply(self.register.interrupted(time.time()))
             await self.resync()
             await _tick()
 
@@ -198,7 +216,13 @@ class Notifier:
     # ── services and phone buttons ────────────────────────────────────────────
 
     async def handle(self, call: ServiceCall) -> None:
-        await self.apply(self._run(call.service, dict(call.data)))
+        d = dict(call.data)
+        if call.service == "answer":
+            await self._answer_call(d["key"], d["button"], call.context)
+            return
+        if call.service == "ask":
+            d["buttons"] = await answer.prepare(self.hass, d["buttons"])
+        await self.apply(self._run(call.service, d))
 
     async def handle_notify(self, call: ServiceCall) -> None:
         """`notify.sb_notify`: a plain notify call, made into notices (bridge.py)."""
@@ -225,6 +249,10 @@ class Notifier:
                 key = d.pop("key")
                 fx = r.notify(key, d.pop("title"), now, **d)
                 self._seen(r.notices[key])
+            case "ask":
+                key = d.pop("key")
+                fx = r.ask(key, d.pop("title"), now, token=secrets.token_hex(4), **d)
+                self._seen(r.notices[key])
             case "clear":
                 fx = r.clear(d["key"])
             case _:
@@ -241,10 +269,71 @@ class Notifier:
                     fx += self.register.dismiss(a["key"], now)
             await self.apply(fx)
             return
+        if action.startswith(ACTION_ANSWER):
+            token, _, button_id = action[len(ACTION_ANSWER):].partition(":")
+            n = self.register.question(token=token)
+            if n is not None:
+                await self._answer(n, button_id, event.context)
+            elif now - self._answered.get(token, 0) > 60:     # else: the second tap of a double tap
+                await self._send(render.too_late())
+            return
         for prefix in (ACTION_DISMISS, *LEGACY_ACTIONS):
             if action.startswith(prefix):
                 await self.apply(self.register.dismiss(action[len(prefix):], now))
                 return
+
+    # ── questions ─────────────────────────────────────────────────────────────
+
+    async def _answer_call(self, key: str, button: str, context: Context) -> None:
+        """`sb_notify.answer`, also what the page's buttons call. `button`: its id or its title."""
+        n = self.register.question(key=key)
+        if n is None:
+            raise ServiceValidationError(f"There is no open question '{key}'")
+        b = next((b for b in n["buttons"] if button in (b["id"], b["title"])), None)
+        if b is None:
+            raise ServiceValidationError(f"'{key}' has no button '{button}'")
+        await self._answer(n, b["id"], context)
+
+    async def _answer(self, n: dict, button_id: str, context: Context) -> None:
+        now = time.time()
+        key, token = n["key"], n["token"]
+        b, fx = self.register.answer(key, button_id, now)
+        if b is None:                       # already being carried out
+            return
+        self._answered = {t: at for t, at in self._answered.items() if now - at < 60} | {token: now}
+        for f in fx:
+            if f["op"] == "show_reply":
+                at = dt_util.as_local(dt_util.utc_from_timestamp(n["asks_at"]))
+                f["text"] = f"I'll ask again at {at.strftime('%-I:%M %p')}."
+        await self.apply(fx)
+        if b["actions"]:
+            self.entry.async_create_background_task(
+                self.hass, self._carry_out(key, token, b, context), f"{DOMAIN} answer {key}")
+        else:
+            self._fire_answer(key, b, "later" if b["remind_after"] else "closed", "", context)
+
+    async def _carry_out(self, key: str, token: str, b: dict, context: Context) -> None:
+        """Run a pressed button's actions and say what came of it. Dropped when the entry unloads
+        or HA stops; the question is then still "running" and `interrupted` picks it up."""
+        task = self.hass.async_create_task(answer.run(self.hass, b, context), f"{DOMAIN} button")
+        try:
+            done, _ = await asyncio.wait({task}, timeout=WORKING_AFTER_SECONDS)
+            n = self.register.notices.get(key)
+            if not done and n is not None and n.get("token") == token:
+                await self._notice_card(n, quiet=True)          # "working on it…"
+            result, why = await task
+        finally:
+            task.cancel()
+        self._answered[token] = time.time()
+        text = {"done": "done.", "sent": "sent, with no errors."}.get(result, f"that didn't work ({why[:200]}).")
+        await self.apply(self.register.finish(key, token, time.time(), ok=result != "failed",
+                                              text=f"{b['title']}: {text}"))
+        self._fire_answer(key, b, result, why, context)
+
+    @callback
+    def _fire_answer(self, key: str, b: dict, result: str, detail: str, context: Context) -> None:
+        self.hass.bus.async_fire(EVENT_ANSWER, {"key": key, "button": b["id"], "title": b["title"],
+                                                "result": result, "detail": detail}, context=context)
 
     # ── effects ───────────────────────────────────────────────────────────────
 
@@ -261,7 +350,13 @@ class Notifier:
                     if alert_tag(a["key"]) in self.posted:    # only where its own card was
                         await self._send(render.resolved(a, linger_seconds=r.settings["resolved"]))
                 case "show_notice":
-                    await self._notice_card(r.notices[f["key"]])
+                    if f["key"] in r.notices:                 # an action may have cleared it meanwhile
+                        await self._notice_card(r.notices[f["key"]])
+                case "show_reply":
+                    tag = notice_tag(f["key"])
+                    if tag in self.posted:
+                        await self._send(render.reply(tag, f["title"], f["text"], seconds=f["seconds"]))
+                        self.posted.discard(tag)              # it goes away by itself
                 case "clear":
                     await self._clear(f["tag"])
         await self._update_summary()
@@ -278,6 +373,8 @@ class Notifier:
             await self._clear(alert_tag(a["key"]))
 
     async def _notice_card(self, n: dict, *, quiet: bool = False) -> None:
+        if n.get("state") == Q_WAITING:     # "remind me": its time has not come
+            return
         show, sound = policy.decide(self.settings, n, "notice")
         if show == "card":
             ch, imp = policy.channel(self.settings, n, "notice", sound)

@@ -5,7 +5,7 @@
 | Repo | github.com/snadboy/sb-notify (public since 2026-11-17; created 2026-11-02) — local `~/projects/git/sb-notify`, branch `main` |
 | Domain | `sb_notify` (MIT), single config entry |
 | Design | Claude Doc "Homelab Incidents & Notifications — Design": https://claude.ai/artifact/X25rMcRs4gBMGPqpBrw6jT |
-| Tests | `python3 tests/test_register.py` (offline, 31 checks: register rules, card payloads, settings policy, notify bridge) |
+| Tests | `python3 tests/test_register.py` (offline, 38 checks: register rules, questions, card payloads, settings policy, notify bridge) |
 | Validate | `docker run --rm -v "$PWD/custom_components":/github/workspace/custom_components:ro ghcr.io/home-assistant/hassfest:latest` |
 | Quick test deploy | `tar czf - --exclude=__pycache__ -C custom_components sb_notify \| ssh snadboy@homeassistant "cd /config/custom_components && sudo tar xzf -"` then a FULL HA restart |
 | Release (Marketplace) | Installed through Marketplace since 2026-11-17 (custom repo, v0.3.0); update entity **`update.sb_notify`** (no `_update` suffix, unlike the other SB repos). Bump `manifest.json` version AND `VERSION` in `frontend/sb-notify.js` (the `?v=` cache-buster) → commit, push → `gh release create vX.Y.Z` → `update.install` on `update.sb_notify` → confirm files → full restart, asked for first (never batched with the install). Use this, not the quick deploy, so Marketplace's record matches the files. |
@@ -138,6 +138,30 @@ their old phone cards (`sb_watch_<entry_id>`) cleared. Settings: `garage_door_op
 `front_door_yale_lock_unlocked_timeout`, `back_door_yale_lock_unlocked_timeout` → own card + ring
 (they rang before, on HA's default channel); the other SB Watch rules are silent summary lines.
 SB Watch failure alerts arrive as source `action_failed_<rule>` (loud, but a summary line unless set).
+
+## 0.5.0 — questions: buttons of your own (2026-12-22, branch `custom-buttons`, NOT INSTALLED YET)
+
+User OK'd "custom buttons in SB Notify" after the 50-mile thermostat push had to bypass SB Notify.
+`sb_notify.ask` = a notice with 1-3 buttons (`actions` + optional `expect` / `remind_after` / neither);
+README "Questions" is the spec. Design points:
+
+- Stored in `register.notices` with `buttons`, `token`, `state` (asked / running / waiting), so ttl,
+  clear, policy and sensors are shared. Rules in register.py, `answer.py` (HA side) validates at ask
+  time and runs a press. Buttons are stored as plain JSON and compiled when used.
+- `token` is new per ask: phone action = `SBN_ANSWER:<token>:<button id>`.
+- "done" is only claimed when `expect` came true; otherwise "sent, with no errors".
+- A condition or `stop` that ends a Script raises nothing; it is read from
+  `script_execution_get()` after `trace_clear()`. Needs HA 2026.12 helpers (hacs.json minimum).
+- HA renders templates in service data at ask time, including those inside buttons ({% raw %} defers).
+- New policy type `question` (own card, ring); "summary" counts as "card" for it.
+
+Verified in a throwaway HA 2026.12.3: the same alert / Dismiss / legacy Ack+Snooze / SB Watch traffic
+through 0.4.1 and 0.5.0 gives identical phone payloads; upgrade in place keeps register and settings and sends
+nothing; every button outcome, double tap, old card, restart mid-action, reminder; page and visual editor.
+Not verified: a real press on the phone.
+
+After install: `automation.thermostat_ask_at_50_miles_from_home` can move to `sb_notify.ask`
+(only after the 2026-12-25 trip).
 
 ## Next steps
 
