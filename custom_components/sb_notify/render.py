@@ -15,7 +15,8 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from .const import (
-    ACTION_DISMISS, ACTION_DISMISS_WARNINGS, CH_RESOLVED, CH_SUMMARY, GROUP, SUMMARY_LINES, TAG_SUMMARY,
+    ACTION_ANSWER, ACTION_DISMISS, ACTION_DISMISS_WARNINGS, CH_NOTICE, CH_RESOLVED, CH_SUMMARY, GROUP, Q_RUNNING,
+    REPLY_SECONDS, SUMMARY_LINES, TAG_LATE, TAG_SUMMARY,
 )
 from .register import alert_tag, notice_tag
 
@@ -71,9 +72,36 @@ def notice(n: dict, *, now: float, loud: bool, channel: str, importance: str) ->
         data["timeout"] = max(1, int(n["expires_at"] - now))
     if n.get("url"):
         data["clickAction"] = n["url"]
+    if n.get("buttons"):
+        return _question(n, data, loud=loud)
     if not n["message"]:                  # notify needs a message: a one-liner goes there, untitled
         return {"message": n["title"], "data": data}
     return {"title": n["title"], "message": n["message"], "data": data}
+
+
+def _question(n: dict, data: dict, *, loud: bool) -> dict:
+    """A notice's card with the question's own buttons; while one is being carried out, none."""
+    if n["state"] == Q_RUNNING:
+        data.update(channel=CH_NOTICE, importance="low", alert_once=True)
+        return {"title": n["title"], "message": f"{n['pressed']}: working on it…", "data": data}
+    data["actions"] = [{"action": f"{ACTION_ANSWER}{n['token']}:{b['id']}", "title": b["title"]} for b in n["buttons"]]
+    if loud:                              # someone is meant to answer: don't let a dozing phone sit on it
+        data["priority"] = "high"
+    message = "\n".join(p for p in (n["note"], n["message"]) if p)
+    if not message:
+        return {"message": n["title"], "data": data}
+    return {"title": n["title"], "message": message, "data": data}
+
+
+def reply(tag: str, title: str | None, text: str, *, seconds: float = REPLY_SECONDS) -> dict:
+    """What came of a pressed button: silent, and gone by itself."""
+    out = {"message": text, "data": {"tag": tag, "group": GROUP, "channel": CH_NOTICE, "importance": "low",
+                                     "alert_once": True, "timeout": int(seconds)}}
+    return {"title": title, **out} if title else out
+
+
+def too_late() -> dict:
+    return reply(TAG_LATE, None, "That question is already closed, so nothing was done.")
 
 
 def _count(n: int, word: str) -> str:

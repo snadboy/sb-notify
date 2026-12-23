@@ -94,3 +94,70 @@ clear:
       required: true
       selector:
         text:
+
+ask:
+  fields:
+    key:
+      required: true
+      example: "garage:open"
+      selector:
+        text:
+    title:
+      required: true
+      example: "Garage is still open"
+      selector:
+        text:
+    message:
+      selector:
+        text:
+          multiline: true
+    buttons:
+      required: true
+      example: '[{"title": "Close it", "actions": [{"action": "cover.close_cover", "target": {"entity_id": "cover.garage"}}], "expect": {"condition": "state", "entity_id": "cover.garage", "state": "closed"}}, {"title": "In 30 minutes", "remind_after": {"minutes": 30}}]'
+      selector:
+        object:
+          multiple: true
+          label_field: title
+          translation_key: button
+          fields:
+            title:
+              required: true
+              selector:
+                text:
+            actions:
+              selector:
+                action:
+            expect:
+              selector:
+                condition:
+            expect_within:
+              selector:
+                duration:
+            remind_after:
+              selector:
+                duration:
+            id:
+              selector:
+                text:
+    url:
+      selector:
+        text:
+    ttl:
+      selector:
+        duration:
+    loud:
+      selector:
+        boolean:
+
+answer:
+  fields:
+    key:
+      required: true
+      example: "garage:open"
+      selector:
+        text:
+    button:
+      required: true
+      example: "Close it"
+      selector:
+        text:

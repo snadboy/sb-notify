@@ -1,7 +1,7 @@
 /* SB Notify — the sidebar page (/sb-notify).
  *
  * Now: three lists, open alerts (worst first; dismissed ones dimmed, with when they come
- * back), live notifications (with when they clear) and recently resolved alerts. It reads
+ * back), live notifications (with when they clear; questions with their buttons) and recently resolved alerts. It reads
  * the attributes of sensor.sb_notify_alerts and sensor.sb_notify_notifications and acts
  * through the sb_notify services.
  *
@@ -11,7 +11,7 @@
  *
  * Row style: window.SBKit from the SB UI Kit integration (a manifest dependency).
  */
-const VERSION = "0.4.1";
+const VERSION = "0.5.0";
 
 const kit = () => (window.SBKit && window.SBKit.api >= 1 ? window.SBKit : null);
 let kitPromise = null;
@@ -83,6 +83,7 @@ select:focus-visible, input:focus-visible { outline: 2px solid var(--primary-col
 .add { display: flex; gap: 8px; padding: 10px 16px 16px; border-top: 1px solid var(--divider-color); }
 .add input { flex: 1; }
 .chans { margin: 0; padding: 4px 16px 16px 34px; font-size: 14px; line-height: 1.6; }
+.ask { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 16px 12px 60px; }
 .chans b { font-weight: 500; }
 .save { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .save .ok { color: var(--success-color, #43a047); font-size: 14px; } .save .bad { color: var(--error-color); font-size: 14px; }
@@ -91,7 +92,7 @@ select:focus-visible, input:focus-visible { outline: 2px solid var(--primary-col
 `;
 const SHOW_OPTS = [["card", "Own card"], ["summary", "Summary line"], ["page", "Page only"]];
 const SOUND_OPTS = [["ring", "Ring"], ["silent", "Silent"], ["alarm", "Alarm channel"]];
-const TYPES = [["critical", "Critical", "alerts"], ["warning", "Warning", "alerts"], ["info", "Info", "alerts"], ["notice", "Notice", "household notices"]];
+const TYPES = [["critical", "Critical", "alerts"], ["warning", "Warning", "alerts"], ["info", "Info", "alerts"], ["notice", "Notice", "household notices"], ["question", "Question", "notices with buttons"]];
 const opts = (list, val, first) => (first ? `<option value="">${first}</option>` : "") + list.map(([v, l]) => `<option value="${v}" ${v === val ? "selected" : ""}>${l}</option>`).join("");
 
 class SbNotifyPanel extends HTMLElement {
@@ -187,10 +188,13 @@ class SbNotifyPanel extends HTMLElement {
       return `<div class="sbk-row dense">${open(x.url, `
           <div class="sbk-ico idle sm"><ha-icon icon="mdi:bell-outline"></ha-icon></div>
           <div class="sbk-txt"><div class="sbk-t">${esc(x.title)}</div>
-            <div class="sbk-s">${line(x.message ? esc(x.message) : "", `posted ${when(x.posted_at)}`, x.expires_at ? `clears ${when(x.expires_at)}` : "until cleared")}</div></div>`)}
+            <div class="sbk-s">${line(x.message ? esc(x.message) : "", `posted ${when(x.posted_at)}`,
+              x.state === "running" ? `${esc(x.pressed)}: working on it…` : x.asks_at ? `asks again ${when(x.asks_at)}` : x.expires_at ? `clears ${when(x.expires_at)}` : x.buttons ? "until answered" : "until cleared")}</div>
+            ${x.note ? `<div class="sbk-m warn">${esc(x.note)}</div>` : ""}</div>`)}
         ${kb(id, `Actions for ${x.title}`)}
         ${menu(id, [{ act: `clear|${x.key}`, icon: "mdi:close-circle-outline", label: "Clear" },
-                    ...(x.url ? [{ act: `url|${x.url}`, icon: "mdi:open-in-new", label: "Open link" }] : [])])}</div>`;
+                    ...(x.url ? [{ act: `url|${x.url}`, icon: "mdi:open-in-new", label: "Open link" }] : [])])}</div>
+        ${x.buttons && x.state !== "running" ? `<div class="ask">${x.buttons.map((b) => `<button class="sbk-btn" type="button" data-key="${esc(x.key)}" data-answer="${esc(b.id)}">${esc(b.title)}</button>`).join("")}</div>` : ""}`;
     };
     const recentRow = (x) => `<div class="sbk-row dense"><div class="sbk-open nolink">
         <div class="sbk-ico run sm"><ha-icon icon="mdi:check"></ha-icon></div>
@@ -221,6 +225,7 @@ class SbNotifyPanel extends HTMLElement {
       this._setMenu(this._menu === b.dataset.menu ? null : b.dataset.menu);
     }));
     body.querySelectorAll(".sbk-menu button").forEach((b) => b.addEventListener("click", () => this._act(b.dataset.act)));
+    body.querySelectorAll("[data-answer]").forEach((b) => b.addEventListener("click", () => { b.disabled = true; this._call("answer", { key: b.dataset.key, button: b.dataset.answer }); }));
     body.querySelector(".more")?.addEventListener("click", () => { this._allRecent = !this._allRecent; this._render(); });
   }
 
@@ -238,7 +243,7 @@ class SbNotifyPanel extends HTMLElement {
     const c = this._cfg, s = c.settings, ch = c.channels;
     const srcs = [...new Set([...(c.sources || []), ...Object.keys(s.sources || {}), ...(this._extra || [])])].sort();
     const typeRow = ([t, name, sub]) => `<div class="grid"><div class="nm">${name}<small>${sub}</small></div>
-        <select data-type="${t}" data-f="show" aria-label="${name}: shows as">${opts(SHOW_OPTS, s.types[t]?.show)}</select>
+        <select data-type="${t}" data-f="show" aria-label="${name}: shows as">${opts(t === "question" ? SHOW_OPTS.filter(([v]) => v !== "summary") : SHOW_OPTS, s.types[t]?.show)}</select>
         <select data-type="${t}" data-f="sound" aria-label="${name}: sound">${opts(SOUND_OPTS, s.types[t]?.sound)}</select></div>`;
     const srcRow = (src) => { const o = (s.sources || {})[src] || {};
       return `<div class="grid"><div class="nm">${esc(src)}</div>
@@ -248,7 +253,7 @@ class SbNotifyPanel extends HTMLElement {
     body.innerHTML = `
       <ha-card>
         <div class="sbk-head"><h2>By type</h2></div>
-        <p class="intro">What happens to each kind of alert or notice. <b>Own card</b>: its own notification. <b>Summary line</b>: a line on the one summary card, which is always silent. <b>Page only</b>: just on this page. A notice's sound applies only when it has its own card.</p>
+        <p class="intro">What happens to each kind of alert or notice. <b>Own card</b>: its own notification. <b>Summary line</b>: a line on the one summary card, which is always silent. <b>Page only</b>: just on this page. A notice's sound applies only when it has its own card. A <b>question</b> needs its own card for its buttons, so a source set to Summary line still gets one for its questions.</p>
         <div class="grid h"><span>Type</span><span>Shows as</span><span>Sound</span></div>
         ${TYPES.map(typeRow).join("")}
       </ha-card>
@@ -334,7 +339,10 @@ class SbNotifyPanel extends HTMLElement {
         ? ["raise", { key: "test:page", title: "TEST: alert from the SB Notify page", message: "Dismiss it, or mark it resolved on the page.", severity: "warning", source: "test" }]
         : ["notify", { key: "test:page", title: "TEST: notification from the SB Notify page", ttl: { minutes: 10 } }],
     }[verb];
-    if (!call) return;
+    if (call) await this._call(...call);
+  }
+
+  async _call(...call) {
     try { this._error = ""; await this._hass.callService("sb_notify", call[0], call[1]); }
     catch (e) { this._error = `Could not ${call[0]}: ${e?.message || e}`; this._render(); }
   }

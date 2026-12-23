@@ -90,4 +90,6 @@ class NoticesSensor(_Base):
         return {"notifications": [{
             "key": n["key"], "title": n["title"], "message": n["message"], "url": n["url"],
             "posted_at": _iso(n["posted_at"]), "expires_at": _iso(n["expires_at"]),
+            **({"state": n["state"], "note": n["note"], "pressed": n["pressed"], "asks_at": _iso(n["asks_at"]),
+                "buttons": [{"id": b["id"], "title": b["title"]} for b in n["buttons"]]} if n.get("buttons") else {}),
         } for n in sorted(self.notifier.register.notices.values(), key=lambda n: -n["posted_at"])]}

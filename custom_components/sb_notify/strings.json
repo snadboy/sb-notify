@@ -131,6 +131,84 @@
           "description": "The key it was raised with."
         }
       }
+    },
+    "ask": {
+      "name": "Ask",
+      "description": "Show a question with up to three buttons of your own. SB Notify runs the pressed button's actions, says whether they worked, and closes the question.",
+      "fields": {
+        "key": {
+          "name": "Key",
+          "description": "Stable id, e.g. garage:open. Asking again with the same key replaces the question."
+        },
+        "title": {
+          "name": "Title",
+          "description": "The question, in one line."
+        },
+        "message": {
+          "name": "Message",
+          "description": "Detail."
+        },
+        "buttons": {
+          "name": "Buttons",
+          "description": "One to three. Templates in them are worked out when the question is asked, not when the button is pressed."
+        },
+        "url": {
+          "name": "URL",
+          "description": "Where a tap on the card goes."
+        },
+        "ttl": {
+          "name": "TTL",
+          "description": "Close it unanswered after this long (default 4 hours; 0 keeps it until answered or cleared)."
+        },
+        "loud": {
+          "name": "Loud",
+          "description": "Ring or stay silent. Left out: the SB Notify page's setting for questions. A sound set there for this source takes precedence."
+        }
+      }
+    },
+    "answer": {
+      "name": "Answer",
+      "description": "Press one of a question's buttons.",
+      "fields": {
+        "key": {
+          "name": "Key",
+          "description": "The key it was asked with."
+        },
+        "button": {
+          "name": "Button",
+          "description": "The button's title or id."
+        }
+      }
+    }
+  },
+  "selector": {
+    "button": {
+      "fields": {
+        "title": {
+          "name": "Title",
+          "description": "What the button says."
+        },
+        "actions": {
+          "name": "Actions",
+          "description": "What it does. Leave empty for a button that only closes the question."
+        },
+        "expect": {
+          "name": "Worked if",
+          "description": "Conditions that should be true afterwards. Without them, SB Notify can only say that the actions ran without errors."
+        },
+        "expect_within": {
+          "name": "Wait up to",
+          "description": "How long that may take (default 30 seconds, at most 15 minutes)."
+        },
+        "remind_after": {
+          "name": "Ask again after",
+          "description": "Instead of actions: put the question away and ask again after this long."
+        },
+        "id": {
+          "name": "Id",
+          "description": "Name of the button in the sb_notify_answer event. Default: made from the title."
+        }
+      }
     }
   }
 }

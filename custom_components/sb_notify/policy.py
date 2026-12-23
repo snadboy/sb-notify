@@ -4,7 +4,7 @@ Pure Python, no Home Assistant import (tested offline).
 
 Settings (edited on the sidebar page's Settings tab, stored in .storage/sb_notify.settings):
 
-    types:   {critical|warning|info|notice: {show, sound}}   what happens by default
+    types:   {critical|warning|info|notice|question: {show, sound}}   what happens by default
     sources: {<source>: {show?, sound?}}                      overrides, one per source
 
     show:  "card"    its own card on the phone
@@ -16,6 +16,9 @@ A source is an alert's `source`, else the part of its key before the first ':'
 ("laundry:dryer" → laundry). An override's sound may be left unset: then the automation
 decides (a notice's `loud`, an alert's `channel`), and failing that the type's default.
 That is how laundry rings when it finishes but not when it starts.
+
+A question (a notice with buttons) is its own type. The summary card has no room for its
+buttons, so "summary" means "card" for it; "page" is honoured, the page shows the buttons.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ DEFAULT_SETTINGS: dict = {
         "warning": {"show": "summary", "sound": "silent"},
         "info": {"show": "page", "sound": "silent"},
         "notice": {"show": "summary", "sound": "silent"},
+        "question": {"show": "card", "sound": "ring"},
     },
     "sources": {},
     "critical_renotify_hours": 4.0,   # a critical alert with its own card rings again this often
@@ -67,16 +71,21 @@ def decide(settings: dict, item: dict, kind: str) -> tuple[str, str]:
     """(show, sound) for an alert (kind "alert") or a notice (kind "notice").
 
     sound is one of SOUNDS, or "custom" when the automation named its own channel."""
-    typ = item.get("severity", "warning") if kind == "alert" else "notice"
+    question = kind == "notice" and bool(item.get("buttons"))
+    typ = item.get("severity", "warning") if kind == "alert" else "question" if question else "notice"
     t = settings["types"].get(typ, {})
     o = settings["sources"].get(source_of(item), {})
     show = o.get("show") or t.get("show") or "summary"
+    if question and show == "summary":
+        show = "card"
     sound = o.get("sound")
     if not sound:
         if item.get("channel"):
             sound = "custom"
         elif item.get("loud"):
             sound = "ring"
+        elif question and item.get("loud") is False:
+            sound = "silent"
         else:
             sound = t.get("sound") or "silent"
     return show, sound
